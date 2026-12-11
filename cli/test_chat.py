@@ -1107,7 +1107,11 @@ def test_addressing_and_owed(root: Path) -> None:
 
     # --- fresh-identity head-anchor on recv ---
     old_cursor_dir = chat.CURSOR_DIR
+    old_replay_max = chat.FRESH_REPLAY_MAX
     chat.CURSOR_DIR = root / "owed-cursors"
+    # This fixture's 5 messages stand in for a BIG room: pin the small-room replay
+    # threshold below it so the anchor-and-skip path is what gets tested here.
+    chat.FRESH_REPLAY_MAX = 2
     try:
         ns_r = Namespace(bus=str(d), room="r", identity="termux-claude-99990000",
                          transport="file", id=None, since=None, addressed_to_me=False,
@@ -1129,6 +1133,7 @@ def test_addressing_and_owed(root: Path) -> None:
               "--from-start: full history replayed (5 msgs)")
     finally:
         chat.CURSOR_DIR = old_cursor_dir
+        chat.FRESH_REPLAY_MAX = old_replay_max
 
     # --- peer field-report fixes (2026-07-02): prefix reply_to + message-recency liveness ---
     # 1) historical PREFIX reply_to must clear owed (wire data from before send resolved prefixes)
@@ -1327,6 +1332,88 @@ def test_broadcast_literal_footgun(root: Path) -> None:
           "NEGATIVE: no coercion notice for a real recipient")
 
 
+def test_codex_review_recv_ack(root: Path) -> None:
+    """Codex review 2026-12-11, five reproduced findings (each was observed failing
+    on 20177b5 before the fix):
+      F1 a new recipient's first recv skipped the first message sent to it
+      F2 recv --from-start did not replay once a cursor existed
+      F3 recv --id X --ack printed the message but wrote no receipt
+      F4 ack <unknown id> exited 0
+      F5 a repeated manual ack wrote a duplicate receipt"""
+    print("\n[codex review: recv/ack]")
+    import contextlib
+    import io
+    from argparse import Namespace
+
+    d = make_file_bus(root, "codexbus")
+    t_alice = FileBusTransport(d, "relay", "alice")
+    old_cursor_dir, old_max = chat.CURSOR_DIR, chat.FRESH_REPLAY_MAX
+    chat.CURSOR_DIR = root / "codex-cursors"
+
+    def ns(identity: str, **kw) -> Namespace:
+        base = dict(bus=str(d), room="relay", identity=identity, transport="file",
+                    id=None, since=None, addressed_to_me=False, exclude_self=False,
+                    summary=False, summary_width=80, json=False, ack=False,
+                    verify_from="off", verify_sig="off", from_start=False)
+        base.update(kw)
+        return Namespace(**base)
+
+    def run(fn, n) -> tuple[str, int]:
+        out, rc = io.StringIO(), 0
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                fn(n)
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+        return out.getvalue(), rc
+
+    def receipts(mid: str) -> int:
+        return sum(1 for m in t_alice.recv(since_id=None)
+                   if m.kind == "ack" and m.reply_to == mid)
+
+    try:
+        # F1 quickstart shape: alice speaks first, bob has never run.
+        m1 = send(t_alice, "alice", "hello-1", to="bob")
+        o, _ = run(chat.cmd_recv, ns("bob"))
+        check("hello-1" in o, "F1: small room -> fresh recipient's first recv shows the first message")
+        # F1 big room: broadcast backlog skipped, exact-addressed mail kept.
+        chat.FRESH_REPLAY_MAX = 1
+        send(t_alice, "alice", "noise-a")
+        send(t_alice, "alice", "for-carol", to="carol")
+        send(t_alice, "alice", "noise-b")
+        o, _ = run(chat.cmd_recv, ns("carol"))
+        check("for-carol" in o and "noise-a" not in o and "noise-b" not in o,
+              "F1: big room -> anchor skips broadcast backlog but keeps mail to this identity")
+        check("addressed to 'carol' kept" in o, "F1: the anchor notice names what it kept")
+        chat.FRESH_REPLAY_MAX = old_max
+        # F2: a cursor now exists for carol; --from-start must still replay everything.
+        o, _ = run(chat.cmd_recv, ns("carol", from_start=True))
+        check("noise-a" in o and "hello-1" in o, "F2: --from-start replays history despite an existing cursor")
+        o2, _ = run(chat.cmd_recv, ns("carol"))
+        check("noise-a" not in o2, "F2: --from-start did not move the cursor")
+        # F3: recv --id --ack writes a receipt, once.
+        m3 = send(t_alice, "alice", "hello-3", to="bob")
+        o, _ = run(chat.cmd_recv, ns("bob", id=m3.id[:8], ack=True))
+        check("hello-3" in o and receipts(m3.id) == 1, "F3: recv --id --ack writes one receipt")
+        run(chat.cmd_recv, ns("bob", id=m3.id[:8], ack=True))
+        check(receipts(m3.id) == 1, "F3: repeating recv --id --ack writes no second receipt")
+        m_other = send(t_alice, "alice", "not-for-bob", to="carol")
+        run(chat.cmd_recv, ns("bob", id=m_other.id[:8], ack=True))
+        check(receipts(m_other.id) == 0, "F3 NEGATIVE: --id --ack does not receipt mail addressed to someone else")
+        # F4: unknown id -> nonzero, while a valid id in the same call is still acked.
+        o, rc = run(chat.cmd_ack, Namespace(bus=str(d), room="relay", identity="bob",
+                                            transport="file", ids=["deadbeef", m1.id[:8]]))
+        check(rc != 0, "F4: ack with an unknown id exits nonzero")
+        check(receipts(m1.id) == 1, "F4: the valid id in the same call was still acked")
+        # F5: a second manual ack is deduped.
+        o, rc = run(chat.cmd_ack, Namespace(bus=str(d), room="relay", identity="bob",
+                                            transport="file", ids=[m1.id[:8]]))
+        check(receipts(m1.id) == 1 and "already acked" in o and rc == 0,
+              "F5: repeated manual ack writes no duplicate receipt and says so")
+    finally:
+        chat.CURSOR_DIR, chat.FRESH_REPLAY_MAX = old_cursor_dir, old_max
+
+
 def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="securedchat-test-"))
     try:
@@ -1354,6 +1441,7 @@ def main() -> int:
         test_signing_v2(root)
         test_addressing_and_owed(root)
         test_broadcast_literal_footgun(root)
+        test_codex_review_recv_ack(root)
     finally:
         _rm(root)
     print()
