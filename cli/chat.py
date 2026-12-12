@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 import signing
+import sig_labels
 from transport import BUS_MARKER, FileBusTransport, GitBusTransport, Message, WebRTCTransport
 
 
@@ -427,10 +428,34 @@ def _maybe_sign(identity: str, msg: "Message", enabled: bool = True, *,
     return msg
 
 
-def _verify_sig(msgs: list, *, policy: str, room: str = "", bus: str = "") -> list:
+def _sig_policy(args) -> str:
+    """--verify-sig, else the env default, else 'mark' (since 2026-12-12: verify and SHOW the
+    status on every message; 'off' must now be asked for)."""
+    return getattr(args, "verify_sig", None) or os.environ.get(CONFIG_ENV_VERIFY_SIG) or "mark"
+
+
+def _sig_prefix(labels: dict, m) -> str:
+    lab = labels.get(m.id, "")
+    return f"{lab} " if lab else ""
+
+
+def _json_row(m, labels: dict) -> str:
+    """The stored row, plus a 'sig' object when it was checked. Output only; the bus is unchanged."""
+    if m.id not in labels:
+        return m.to_jsonl()
+    row = json.loads(m.to_jsonl())
+    row["sig"] = {"label": labels[m.id]}
+    return json.dumps(row, ensure_ascii=False)
+
+
+def _verify_sig(msgs: list, *, policy: str, room: str = "", bus: str = "",
+                labels: dict | None = None) -> list:
     """Verify each message's signature against pinned allowed_signers.
 
-    policy: 'warn'  → flag non-verified on stderr, KEEP them (observability
+    labels: if given, filled with message id -> the visible label (sig_labels.label_for),
+            for every message KEPT, so callers print the verdict on the message itself.
+    policy: 'mark'  → verify, keep all, no stderr lines (the label is on the message).
+            'warn'  → flag non-verified on stderr, KEEP them (observability
                        during rollout — an all-unsigned bus shouldn't vanish).
             'strict'→ DROP anything not VERIFIED (fail-closed: unsigned,
                        unknown-signer, bad-sig, and verify-errors all rejected).
@@ -440,7 +465,12 @@ def _verify_sig(msgs: list, *, policy: str, room: str = "", bus: str = "") -> li
     kept = []
     for m in msgs:
         res = signing.verify(m, room=room, bus=bus, require_v2=require_v2)
+        if labels is not None:
+            labels[m.id] = sig_labels.label_for(res, m)
         if res.status is signing.SigStatus.VERIFIED:
+            kept.append(m)
+            continue
+        if policy == "mark":
             kept.append(m)
             continue
         label = {
@@ -584,15 +614,15 @@ def cmd_recv(args: argparse.Namespace) -> None:
         # Review 2026-09-02: this path skipped --verify-sig entirely, so under strict a
         # forged row dropped from the summary printed UNLABELLED when fetched by id --
         # and by-id is exactly how monitors hand bodies to a reader.
-        sig_policy = args.verify_sig or os.environ.get(CONFIG_ENV_VERIFY_SIG) or "off"
+        sig_policy = _sig_policy(args)
+        labels: dict = {}
         if sig_policy != "off":
             _room, _bus = _sig_ctx(t)
-            if not _verify_sig([m], policy=sig_policy, room=_room, bus=_bus):
+            if not _verify_sig([m], policy=sig_policy, room=_room, bus=_bus, labels=labels):
                 sys.exit(f"message {m.id[:8]} DROPPED by --verify-sig {sig_policy}")
-        if args.json:
-            print(m.to_jsonl())
-            return
-        prefix = f"[{m.from_}"
+        # (The --json early return that used to sit here skipped the --ack block below:
+        #  the F3 defect's sibling, found 2026-12-12 while adding sig labels.)
+        prefix = _sig_prefix(labels, m) + f"[{m.from_}"
         if m.to:
             prefix += f"→{m.to}"
         if m.reply_to:
@@ -607,7 +637,7 @@ def cmd_recv(args: argparse.Namespace) -> None:
                 print(f"securedchat: acked {m.id[:8]}",
                       file=(sys.stderr if args.json else sys.stdout))
         if args.json:
-            print(m.to_jsonl())
+            print(_json_row(m, labels))
             return
         print(prefix)
         print(m.body)
@@ -658,10 +688,11 @@ def cmd_recv(args: argparse.Namespace) -> None:
         msgs = [m for m in msgs if m.from_ != identity]
     if args.verify_from != "off":
         msgs = _verify_from(t, msgs, strict=(args.verify_from == "strict"))
-    sig_policy = args.verify_sig or os.environ.get(CONFIG_ENV_VERIFY_SIG) or "off"
+    sig_policy = _sig_policy(args)
+    labels: dict = {}
     if sig_policy != "off":
         _room, _bus = _sig_ctx(t)
-        msgs = _verify_sig(msgs, policy=sig_policy, room=_room, bus=_bus)
+        msgs = _verify_sig(msgs, policy=sig_policy, room=_room, bus=_bus, labels=labels)
     if getattr(args, "ack", False):
         _prior = _prior_acks(t, identity)
         _to_ack = [m for m in msgs if _ack_eligible(identity, m) and m.id not in _prior]
@@ -673,14 +704,14 @@ def cmd_recv(args: argparse.Namespace) -> None:
     if args.summary:
         print(f"{len(msgs)} pending")
         for m in msgs:
-            print(_summary_line(m, args.summary_width))
+            print(_sig_prefix(labels, m) + _summary_line(m, args.summary_width))
         return
     if args.json:
         for m in msgs:
-            print(m.to_jsonl())
+            print(_json_row(m, labels))
         return
     for m in msgs:
-        prefix = f"[{m.from_}"
+        prefix = _sig_prefix(labels, m) + f"[{m.from_}"
         if m.to:
             prefix += f"→{m.to}"
         if m.reply_to:
@@ -784,7 +815,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
         since = _recent[-1].id if _recent else None
     else:
         since = args.since if args.since is not None else _resolve_since(t, identity, room)
-    sig_policy = args.verify_sig or os.environ.get(CONFIG_ENV_VERIFY_SIG) or "off"
+    sig_policy = _sig_policy(args)
     _room, _bus = _sig_ctx(t)
     try:
         for m in t.watch(poll_seconds=args.poll, since_id=since):
@@ -792,12 +823,14 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 continue
             if args.exclude_self and m.from_ == identity:
                 continue
-            if sig_policy != "off" and not _verify_sig([m], policy=sig_policy, room=_room, bus=_bus):
-                continue  # dropped by strict policy (warn keeps + already logged)
+            labels: dict = {}
+            if sig_policy != "off" and not _verify_sig([m], policy=sig_policy, room=_room, bus=_bus,
+                                                       labels=labels):
+                continue  # dropped by strict policy (warn/mark keep; the label is on the line)
             if args.json:
-                print(m.to_jsonl(), flush=True)
+                print(_json_row(m, labels), flush=True)
             else:
-                prefix = f"[{m.from_}"
+                prefix = _sig_prefix(labels, m) + f"[{m.from_}"
                 if m.to:
                     prefix += f"→{m.to}"
                 if m.reply_to:
@@ -1270,10 +1303,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s_recv.add_argument(
         "--verify-sig",
-        choices=["off", "warn", "strict"],
+        choices=["off", "mark", "warn", "strict"],
         default=None,
         help=f"verify each message's cryptographic signature against pinned keys "
-             f"(see `trust`/`keygen`). off (default) = skip; warn = flag "
+             f"(see `trust`/`keygen`). mark (default) = keep all, print the status ON each "
+             f"message ([sig ok] / [UNVERIFIED: ...] / [ALERT: ...]); off = skip; warn = mark + flag "
              f"unsigned/unknown/bad on stderr but keep; strict = drop anything not "
              f"VERIFIED (fail-closed). Env {CONFIG_ENV_VERIFY_SIG} sets a fleet-wide "
              f"default. Recommended progression: off → warn (once peers sign) → "
@@ -1418,7 +1452,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s_watch.add_argument("--json", action="store_true", help="output as JSONL")
     s_watch.add_argument(
-        "--verify-sig", choices=["off", "warn", "strict"], default=None,
+        "--verify-sig", choices=["off", "mark", "warn", "strict"], default=None,
         help=f"verify signatures on streamed messages (see recv --verify-sig); "
              f"strict drops non-verified. Env {CONFIG_ENV_VERIFY_SIG} sets the default.",
     )
