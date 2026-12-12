@@ -45,6 +45,10 @@ CONFIG_DIR = Path.home() / ".config" / "securedchat"
 LEGACY_LAST_SEEN_FILE = CONFIG_DIR / "last-seen-id"
 # Per-(identity, room) cursors live here, one file each.
 CURSOR_DIR = CONFIG_DIR / "cursors"
+# A fresh identity replays a room this small whole instead of anchoring at HEAD:
+# the anchor exists for cold-boot noise on big shared buses, not for a new room
+# whose first message is the one you came to read (Codex review 2026-12-11, F1).
+FRESH_REPLAY_MAX = 20
 
 # Cap on body length for plain `recv` output so one huge message can't flood an
 # LLM caller's context. Full body is always available via `recv --id` / `--json`.
@@ -594,24 +598,53 @@ def cmd_recv(args: argparse.Namespace) -> None:
         if m.reply_to:
             prefix += f" re:{m.reply_to[:8]}"
         prefix += f" id={m.id[:12]} kind={m.kind}]"
+        if getattr(args, "ack", False):
+            # Codex review 2026-12-11 (F3): this path returned before the --ack block,
+            # so `recv --id X --ack` printed the message and silently emitted no receipt,
+            # while `recv --summary --ack` did. Same rule as the batch path.
+            if _ack_eligible(identity, m) and m.id not in _prior_acks(t, identity):
+                _emit_ack(t, identity, m)
+                print(f"securedchat: acked {m.id[:8]}",
+                      file=(sys.stderr if args.json else sys.stdout))
+        if args.json:
+            print(m.to_jsonl())
+            return
         print(prefix)
         print(m.body)
         return
-    since = args.since if args.since is not None else _resolve_since(t, identity, room)
-    fresh_anchor = (args.since is None and since is None
-                    and not getattr(args, "from_start", False))
+    from_start = getattr(args, "from_start", False)
+    # Codex review 2026-12-11 (F2): --from-start used to be honoured only when NO
+    # cursor existed, so after the fresh-identity anchor (which writes a cursor) the
+    # very replay path that anchor message names returned nothing old. --from-start
+    # now ignores the cursor outright (and does not move it).
+    if args.since is not None:
+        since = args.since
+    elif from_start:
+        since = None
+    else:
+        since = _resolve_since(t, identity, room)
+    fresh_anchor = args.since is None and since is None and not from_start
     msgs = t.recv(since_id=since)
     if fresh_anchor and msgs:
         # Fresh identity (no cursor anywhere): anchor at HEAD instead of replaying
         # the room's whole history as "pending" (the cold-cursor boot noise).
         # Loud, never silent (R1 principle kept): count + replay path printed.
+        # Codex review 2026-12-11 (F1): the anchor used to drop EVERYTHING, so in the
+        # quickstart a recipient's first recv skipped the first message sent to it.
+        # Now: a small room (<= FRESH_REPLAY_MAX) is replayed whole, and in a big room
+        # only broadcast/bare-name history is skipped -- mail addressed to this exact
+        # identity is never dropped by the anchor.
         head = msgs[-1].id
         _write_last_seen(identity, room, head)
-        print(f"securedchat: fresh identity {identity!r} — cursor anchored at HEAD "
-              f"({head[:8]}); {len(msgs)} historical message(s) skipped "
-              f"(replay: --from-start or --since <id>)",
-              file=(sys.stderr if args.json else sys.stdout))
-        msgs = []
+        if len(msgs) > FRESH_REPLAY_MAX:
+            kept = [m for m in msgs if m.to == identity]
+            skipped = len(msgs) - len(kept)
+            print(f"securedchat: fresh identity {identity!r} — cursor anchored at HEAD "
+                  f"({head[:8]}); {skipped} historical message(s) skipped, "
+                  f"{len(kept)} addressed to {identity!r} kept "
+                  f"(replay all: --from-start or --since <id>)",
+                  file=(sys.stderr if args.json else sys.stdout))
+            msgs = kept
     if not t.last_pull_ok:
         # R2: surface staleness on the SAME stream as the result (stdout for
         # human/monitor output; stderr under --json to keep the stream parseable)
@@ -630,10 +663,8 @@ def cmd_recv(args: argparse.Namespace) -> None:
         _room, _bus = _sig_ctx(t)
         msgs = _verify_sig(msgs, policy=sig_policy, room=_room, bus=_bus)
     if getattr(args, "ack", False):
-        _prior = {m.reply_to for m in t.recv(since_id=None)
-                  if m.kind == "ack" and m.from_ == identity}
-        _to_ack = [m for m in msgs if m.kind != "ack" and m.from_ != identity
-                   and _addressed_to(identity, m.to) and m.id not in _prior]
+        _prior = _prior_acks(t, identity)
+        _to_ack = [m for m in msgs if _ack_eligible(identity, m) and m.id not in _prior]
         for _m in _to_ack:
             _emit_ack(t, identity, _m)
         if _to_ack:
@@ -950,21 +981,50 @@ def _emit_ack(t, identity: str, target: Message) -> None:
     t.send(m)
 
 
+def _prior_acks(t, identity: str) -> set:
+    """Ids this identity has already acknowledged (its kind=ack receipts' reply_to)."""
+    return {m.reply_to for m in t.recv(since_id=None)
+            if m.kind == "ack" and m.from_ == identity}
+
+
+def _ack_eligible(identity: str, m: Message) -> bool:
+    """A message this identity may receipt: not itself a receipt, not its own, and
+    addressed to it (exact, bare name, or broadcast)."""
+    return m.kind != "ack" and m.from_ != identity and _addressed_to(identity, m.to)
+
+
 def cmd_ack(args: argparse.Namespace) -> None:
     t, _, identity = _build_transport(args)
     all_msgs = t.recv(since_id=None)
+    prior = _prior_acks(t, identity)
     acked: list[str] = []
+    already: list[str] = []
+    failed = False
     for raw in args.ids:
         matches = [m for m in all_msgs if m.id.startswith(raw) and m.kind != "ack"]
         if not matches:
             print(f"no message matches id: {raw}", file=sys.stderr)
+            failed = True
             continue
         if len(matches) > 1:
             print(f"ambiguous id {raw!r}: {', '.join(m.id[:12] for m in matches)}", file=sys.stderr)
+            failed = True
             continue
-        _emit_ack(t, identity, matches[0])
-        acked.append(matches[0].id[:8])
-    print(f"acked: {', '.join(acked) if acked else '(none)'}")
+        target = matches[0]
+        # Codex review 2026-12-11 (F5): a repeated manual ack wrote a second receipt.
+        # Dedup against this identity's prior receipts, same as `recv --ack`.
+        if target.id in prior:
+            already.append(target.id[:8])
+            continue
+        _emit_ack(t, identity, target)
+        prior.add(target.id)
+        acked.append(target.id[:8])
+    print(f"acked: {', '.join(acked) if acked else '(none)'}"
+          + (f"; already acked: {', '.join(already)}" if already else ""))
+    # Codex review 2026-12-11 (F4): an unmatched/ambiguous id used to exit 0, so a
+    # script could not tell a receipt was never written. Valid ids are still acked.
+    if failed:
+        sys.exit(1)
 
 
 def cmd_delivered(args: argparse.Namespace) -> None:
