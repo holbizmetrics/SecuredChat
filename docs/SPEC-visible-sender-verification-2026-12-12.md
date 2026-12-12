@@ -72,3 +72,25 @@ Non-regression: every existing `cli/test_*.py` stays green.
 - Verifying costs one `ssh-keygen` call per displayed message; measured and stated in the result, not assumed.
 - `[sig ok]` means "signed by a key pinned on THIS box for that name". It is only as good as the pins; a key
   pinned wrongly verifies wrongly.
+
+## Result (2026-12-12, Windows desktop)
+
+- `cli/test_sig_visible.py` **20/20** (checks 1-9 plus setup), labels read from STDOUT. Mutations, each red on its
+  own check: default back to `off` -> 11 red; label only on stderr (the old behaviour) -> 10 red incl. check 2;
+  relay rule removed -> check 6 only; F3 sibling restored -> check 7e only. All 15 `cli/test_*.py` green.
+- **Found while building, fixed here:** `recv --id X --json --ack` returned before the ack block, so it printed the
+  message and wrote no receipt: the F3 defect's sibling that PR #3 missed (check 7e).
+- **Two defects in the battery itself, caught before shipping:** `check()` was called with its arguments swapped,
+  so every check passed whatever happened; and the receipt check read `len(acks) >= 0`, always true. Both fixed;
+  the mutations above are the evidence the checks can now go red.
+- **On a copy of the real bus** (prometheus-relay, 4,547 rows, this box's pins): **0 verified**. 4,377 unsigned;
+  170 signed but no pinned key. Control: this box has NO `allowed_signers` file, so nothing could verify; check 1
+  shows `[sig ok]` appears once a key is pinned. The 170 signatures come from 5 old names, nearly all before
+  2026-07-08 (`windows-claude` 93, `termux-claude` 57, `vulcan` 12, `termux-claude-lab` 5, a Codex id 3 on
+  2026-12-04). Per-session identities (`windows-claude-<token>`) do not sign. Cost: 3.5 s for all 4,547.
+
+## Next step (not in this slice)
+
+The labels now say the truth: today nothing on the bus is verified. Making messages VERIFIED needs (1) today's
+sessions to sign again, with a per-box key, since per-session names rotate; and (2) each box to pin the others'
+keys. Then the PCLA monitor follow-up named above.
