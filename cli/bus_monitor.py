@@ -50,6 +50,28 @@ sys.path.insert(0, str(HERE))
 from transport import GitBusTransport, Message  # noqa: E402
 
 
+def watch_resilient(t, poll, since, sleep=time.sleep):
+    """t.watch, restarted after a send-lock timeout instead of dying.
+
+    With --heartbeat the heartbeat thread holds the transport's send lock across pull, commit and
+    push retries; recv waits a bounded time for the same lock and raises TimeoutError. The watch
+    loop used to catch only KeyboardInterrupt, so that contention ended the monitor (2026-12-18,
+    three crashes in a day, reported by the prometheus-vanilla session). Only TimeoutError is
+    retried, and each time it is said on stderr; any other exception still ends the monitor. The
+    restart resumes after the last EMITTED message, so nothing is skipped or shown twice."""
+    last = since
+    while True:
+        try:
+            for m in t.watch(poll_seconds=poll, since_id=last):
+                last = m.id
+                yield m
+            return
+        except TimeoutError as e:
+            print(f"BUS_WARN recv timed out ({e}); retrying from {str(last)[:8]} "
+                  f"in {poll:g}s", file=sys.stderr, flush=True)
+            sleep(poll)
+
+
 def force_utf8_io() -> None:
     """UTF-8 stdout/stderr so Unicode bodies don't crash a cp1252 console."""
     for name in ("stdout", "stderr"):
@@ -195,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # transport.watch keeps an in-memory cursor and (post-A1 fix) re-anchors
         # if the start anchor ever goes stale — it never writes the saved cursor.
-        for m in t.watch(poll_seconds=args.poll, since_id=since):
+        for m in watch_resilient(t, args.poll, since):
             if not _passes(m, identity, args.include_self, args.all):
                 continue
             emit(m, args.body_width)
