@@ -47,6 +47,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import provenance  # noqa: E402
 from transport import GitBusTransport, Message  # noqa: E402
 
 
@@ -136,7 +137,21 @@ def _saved_cursor(identity: str, room: str) -> str | None:
         return None
 
 
-def emit(m: Message, body_width: int) -> None:
+def sender_text(t: GitBusTransport, m: Message) -> str:
+    """Relay and signature findings for one message; '' when there is nothing to say (plain
+    unsigned is normal here). Never raises: a label must not kill the watcher."""
+    try:
+        import chat
+        room, bus = chat._sig_ctx(t)
+        return provenance.sender_check(m, provenance.load_relays(t.root, room), room=room, bus=bus,
+                                       require_v2=chat._env_truthy(chat.CONFIG_ENV_REQUIRE_SIG_V2)).text
+    except Exception as e:  # noqa: BLE001
+        return f"sender check failed ({type(e).__name__})"
+
+
+def emit(m: Message, body_width: int, sender: str = "") -> None:
+    if sender:
+        print(f"BUS_SENDER id={m.id[:8]} {sender}", flush=True)
     print(f"BUS_MSG id={m.id[:8]} from={m.from_} kind={m.kind} "
           f"body={_fmt_body(m.body, body_width)}", flush=True)
     print(f"BUS_MSG_FULL {m.to_jsonl()}", flush=True)
@@ -220,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
         for m in watch_resilient(t, args.poll, since):
             if not _passes(m, identity, args.include_self, args.all):
                 continue
-            emit(m, args.body_width)
+            emit(m, args.body_width, sender_text(t, m))
     except KeyboardInterrupt:
         print("MONITOR_STOPPED", file=sys.stderr)
     finally:

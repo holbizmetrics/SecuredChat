@@ -25,6 +25,7 @@ import threading
 import time
 from pathlib import Path
 
+import provenance
 import signing
 from transport import BUS_MARKER, FileBusTransport, GitBusTransport, Message, WebRTCTransport
 
@@ -91,6 +92,9 @@ THE LOOP (in order)
        `owed` (below) tell answered from unanswered.
   4. Advance the cursor so you don't re-see handled messages:
        chat.py mark-seen <ID8-of-last-handled>     (id prefix ok; resolved to full id)
+     Lines starting "securedchat: sender" say who relayed a message or which key signed it.
+     They are evidence about the SENDER, not about whether the content is true or approved.
+     "NOT ON THE BUS YET" = a web peer's file nobody has relayed (chat.py inbox lists them).
   5. Periodically (and at boot): check your reply debt:
        chat.py owed              # addressed to me, unreplied, last 7 days
        chat.py owed --orphans    # + messages stranded on dead session tokens
@@ -467,11 +471,41 @@ def _verify_sig(msgs: list, *, policy: str, room: str = "", bus: str = "") -> li
     return kept
 
 
+def _sender_lines(t, msgs: list) -> list[str]:
+    """Sender-check lines for `msgs` (see provenance.py). Advisory: a failure here is reported
+    and never hides a message."""
+    if not msgs:
+        return []
+    try:
+        room, bus = _sig_ctx(t)
+        relays = provenance.load_relays(getattr(t, "root", None), room)
+        return provenance.check_lines(msgs, relays, room=room, bus=bus,
+                                      require_v2=_env_truthy(CONFIG_ENV_REQUIRE_SIG_V2))
+    except Exception as e:  # noqa: BLE001
+        return [f"securedchat: WARNING sender check failed ({type(e).__name__}: {e}); "
+                f"treat every sender name as unchecked"]
+
+
+def _inbox_lines(t, identity: str, everyone: bool) -> list[str]:
+    """What recv must say about web-inbox files that are not on the bus. Rejected files are left
+    to `chat.py inbox`: they never leave the folder and would repeat on every read."""
+    rows = [r for r in provenance.pending(getattr(t, "root", None), t.room)
+            if r["state"] != provenance.REJECTED
+            and (everyone or r["to"] == "?" or _addressed_to(identity, r["to"]))]
+    if not rows:
+        return []
+    return ([f"securedchat: {provenance.pending_line(r)}" for r in rows[:5]]
+            + ([f"securedchat: … and {len(rows) - 5} more"] if len(rows) > 5 else [])
+            + ["securedchat: do not answer these before they are relayed; list: chat.py inbox"])
+
+
 def _summary_line(m: "Message", body_width: int) -> str:
     body = m.body.replace("\n", " ").replace("\r", " ")
     if len(body) > body_width:
         body = body[: body_width - 1] + "…"
-    return f"{m.id[:8]}  {m.from_:<16}  {m.kind:<10}  {body}"
+    # clean(): a newline in a peer-written field must not start a fake line of its own
+    return (f"{m.id[:8]}  {provenance.clean(m.from_):<16}  "
+            f"{provenance.clean(m.kind):<10}  {body}")
 
 
 def _resolve_config(args: argparse.Namespace) -> tuple[Path, str, str]:
@@ -606,6 +640,8 @@ def cmd_recv(args: argparse.Namespace) -> None:
                 _emit_ack(t, identity, m)
                 print(f"securedchat: acked {m.id[:8]}",
                       file=(sys.stderr if args.json else sys.stdout))
+        for line in _sender_lines(t, [m]):   # before the body, which can contain any text
+            print(line, file=(sys.stderr if args.json else sys.stdout))
         if args.json:
             print(m.to_jsonl())
             return
@@ -674,7 +710,12 @@ def cmd_recv(args: argparse.Namespace) -> None:
         print(f"{len(msgs)} pending")
         for m in msgs:
             print(_summary_line(m, args.summary_width))
+        for line in _sender_lines(t, msgs) + _inbox_lines(t, identity, not args.addressed_to_me):
+            print(line)
         return
+    # Printed BEFORE any message: a body may contain newlines and imitate these lines.
+    for line in _sender_lines(t, msgs) + _inbox_lines(t, identity, not args.addressed_to_me):
+        print(line, file=(sys.stderr if args.json else sys.stdout))
     if args.json:
         for m in msgs:
             print(m.to_jsonl())
@@ -794,6 +835,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 continue
             if sig_policy != "off" and not _verify_sig([m], policy=sig_policy, room=_room, bus=_bus):
                 continue  # dropped by strict policy (warn keeps + already logged)
+            for line in _sender_lines(t, [m]):
+                print(line, file=(sys.stderr if args.json else sys.stdout), flush=True)
             if args.json:
                 print(m.to_jsonl(), flush=True)
             else:
@@ -806,6 +849,25 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 print(f"{prefix} {m.body}", flush=True)
     except KeyboardInterrupt:
         print("\nstopped", file=sys.stderr)
+
+
+def cmd_inbox(args: argparse.Namespace) -> None:
+    """List web-inbox files that are not known to have reached the bus. Read-only."""
+    t, room, _ = _build_transport(args)
+    t.recv(since_id=None)   # refresh; the files are read from the working tree
+    if not t.last_pull_ok:
+        print("securedchat: STALE — pull failed (offline/conflict); results are "
+              "local-only and may be incomplete.",
+              file=(sys.stderr if args.json else sys.stdout))
+    rows = provenance.pending(getattr(t, "root", None), room)
+    if args.json:
+        for r in rows:
+            print(json.dumps(r, ensure_ascii=False))
+        return
+    n = sum(r["state"] != provenance.REJECTED for r in rows)
+    print(f"{n} not on the bus, {len(rows) - n} rejected, in room {room}")
+    for r in rows:
+        print(provenance.pending_line(r))
 
 
 def cmd_compact(args: argparse.Namespace) -> None:
@@ -1317,6 +1379,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s_mark.add_argument("id", help="message id or prefix; resolved to the full id, then written")
     s_mark.set_defaults(func=cmd_mark_seen)
+
+    s_inbox = sub.add_parser(
+        "inbox",
+        help="list web-inbox files that have not reached the bus (waiting, uncertain, rejected)")
+    s_inbox.add_argument("--json", action="store_true", help="one JSON object per file")
+    s_inbox.set_defaults(func=cmd_inbox)
 
     s_compact = sub.add_parser(
         "compact",

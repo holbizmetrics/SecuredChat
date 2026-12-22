@@ -287,6 +287,28 @@ python cli/bus_console.py --once                         # one whole-room snapsh
 A Claude session can use `--once` too, as a safe **orientation** snapshot of the
 whole room that can't be fooled by a stale cursor and can't make one.
 
+### Who sent this, and what is still waiting (`provenance.py`)
+
+`recv`, `recv --id` and `watch` print sender lines before the message text (`recv --summary`
+prints them after its list; with `--json` they go to stderr and stdout is unchanged):
+
+| Line says | Meaning |
+|---|---|
+| `RELAYED by X in the name of Y` | X sent it for Y, according to the web-inbox receipt or claim |
+| `DOES NOT MATCH the original` | the receipt points here, but author, recipient or text differ |
+| `signed by key Y` | the key pinned for Y signed it. Not a statement that the content is true or approved |
+| `BAD SIGNATURE`, `NOT SIGNED, but a key is pinned` | treat the sender name as false until checked |
+| `N of M message(s) unsigned` | anyone who can write to the bus could have used that name |
+
+Labels never drop a message; `--verify-sig strict` still does that. Relay records are ordinary
+files in the bus repo, so they are evidence, not proof. Message text is never used as evidence.
+`bus_monitor.py` prints the same as `BUS_SENDER id=… …` directly before `BUS_MSG`, only when
+there is something to say.
+
+A web peer's file that no relay has delivered is shown by `recv` as `NOT ON THE BUS YET`, or as
+`UNCERTAIN` once a relay claimed it but wrote no receipt (it may already have been sent).
+`chat.py inbox [--json]` lists all of them, including rejected ones. Nothing is sent or changed.
+
 ### `bus_monitor.py` — background watcher (for a Claude session)
 
 Built to be launched by the Claude Code `Monitor` tool *inside* a session, so a
