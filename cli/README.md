@@ -301,13 +301,15 @@ prints them after its list; with `--json` they go to stderr and stdout is unchan
 | `N of M message(s) unsigned` | anyone who can write to the bus could have used that name |
 
 Labels never drop a message; `--verify-sig strict` still does that. Relay records are ordinary
-files in the bus repo, so they are evidence, not proof. Message text is never used as evidence.
+files in the bus repo, so they are evidence, not proof. Message text never creates a label; it can
+only fail to match. In `watch`, a long message can imitate the label line of the next one, and a
+receipt rewritten in place is noticed only after a restart.
 `bus_monitor.py` prints the same as `BUS_SENDER id=… …` directly before `BUS_MSG`, only when
 there is something to say.
 
 A web peer's file that no relay has delivered is shown by `recv` as `NOT ON THE BUS YET`, or as
 `UNCERTAIN` once a relay claimed it but wrote no receipt (it may already have been sent).
-`chat.py inbox [--json]` lists all of them, including rejected ones. Nothing is sent or changed.
+`bus_monitor.py` does not announce waiting files. `chat.py inbox [--json]` lists all of them, including rejected ones. Nothing is sent or changed.
 
 ### `bus_monitor.py` — background watcher (for a Claude session)
 

@@ -21,6 +21,7 @@ every member can write, so it is evidence, not proof.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,6 +54,11 @@ def _norm(s) -> str:
     return " ".join(str(s or "").split())
 
 
+# Exactly what the relay adds around the original text: an optional seal, one provenance line.
+_WRAPPER = re.compile(r"\A(?:\[SEAL-OPEN [^\]\n]*\]\s*)?\[via web-inbox ([0-9a-f-]{36}) · relayed by [^\]\n]*\]"
+                      r"[ \t]*\n(.*?)(?:\n\[SEAL-END\]\s*)?\Z", re.S)
+
+
 @dataclass
 class Relay:
     uuid: str
@@ -61,12 +67,13 @@ class Relay:
     original: dict | None    # the inbox file, None if missing or unreadable
 
     def matches(self, msg) -> bool:
-        """The original has the same author, the same recipient, and its text is in the message
-        (the relay wraps the text in a seal, so it is contained, not equal)."""
-        o = self.original
-        return bool(o and _norm(o.get("body")) and o.get("from") == msg.from_
-                    and (o.get("to") or None) == msg.to
-                    and _norm(o.get("body")) in _norm(msg.body))
+        """Same author, same recipient, and the message is the relay's wrapper for THIS inbox file
+        around exactly the original text (whitespace aside). Containment is not enough: a sentence
+        added to the original would keep a clean label (review 0ae3ada8)."""
+        o, w = self.original, _WRAPPER.match(msg.body or "")
+        return bool(o and w and w.group(1) == self.uuid and _norm(o.get("body"))
+                    and o.get("from") == msg.from_ and (o.get("to") or None) == msg.to
+                    and _norm(o.get("body")) == _norm(w.group(2)))
 
 
 class Relays:
