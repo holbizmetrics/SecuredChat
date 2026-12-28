@@ -1414,6 +1414,82 @@ def test_codex_review_recv_ack(root: Path) -> None:
         chat.CURSOR_DIR, chat.FRESH_REPLAY_MAX = old_cursor_dir, old_max
 
 
+def test_manual_ack_addressee(root: Path) -> None:
+    """Review 2026-12-28 (AI-Models, after Astra's M04 question "can an acknowledgement
+    arrive from the wrong session?"). Observed on 6dd379c: alice sends --to bob, carol
+    runs `ack <id>`, exit 0, and `delivered` prints "acknowledged by: carol". The
+    recv --ack paths applied _ack_eligible; the manual verb did not."""
+    print("\n[manual ack: only an addressee may receipt]")
+    import contextlib
+    import io
+    from argparse import Namespace
+
+    d = make_file_bus(root, "ackbus")
+    t_alice = FileBusTransport(d, "relay", "alice")
+
+    def run(fn, identity: str, **kw) -> tuple[str, str, int]:
+        out, err, rc = io.StringIO(), io.StringIO(), 0
+        n = Namespace(bus=str(d), room="relay", identity=identity, transport="file", **kw)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                fn(n)
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+        return out.getvalue(), err.getvalue(), rc
+
+    def receipts(mid: str) -> list[str]:
+        return sorted(m.from_ for m in t_alice.recv(since_id=None)
+                      if m.kind == "ack" and m.reply_to == mid)
+
+    directed = send(t_alice, "alice", "task for bob only", to="bob")
+    o, e, rc = run(chat.cmd_ack, "carol", ids=[directed.id[:8]])
+    check(receipts(directed.id) == [], "a non-addressee's manual ack writes NO receipt")
+    check(rc != 0, "a non-addressee's manual ack exits nonzero")
+    check("not addressed to" in e and "bob" in e, "the refusal names who the message was for")
+    o, e, rc = run(chat.cmd_delivered, "alice", id=directed.id[:8], json=False)
+    check("not yet acknowledged" in o, "delivered: a refused receipt leaves the message unacknowledged")
+
+    # controls: the same verb must still work for the people it is for
+    o, e, rc = run(chat.cmd_ack, "bob", ids=[directed.id[:8]])
+    check(rc == 0 and receipts(directed.id) == ["bob"], "CONTROL: the addressee's manual ack writes one receipt")
+    bare = send(t_alice, "alice", "for any windows-claude", to="windows-claude")
+    o, e, rc = run(chat.cmd_ack, "windows-claude-ab5131a4", ids=[bare.id[:8]])
+    check(rc == 0 and receipts(bare.id) == ["windows-claude-ab5131a4"],
+          "CONTROL: a bare-name address is acked by a session carrying that name")
+    o, e, rc = run(chat.cmd_ack, "windows-claude-ab5131a4", ids=[directed.id[:8]])
+    check(rc != 0 and receipts(directed.id) == ["bob"], "a session with a different name is still refused")
+    everyone = send(t_alice, "alice", "to the room")
+    o, e, rc = run(chat.cmd_ack, "carol", ids=[everyone.id[:8]])
+    check(rc == 0 and receipts(everyone.id) == ["carol"], "CONTROL: a broadcast may be acked by anyone but its sender")
+    o, e, rc = run(chat.cmd_ack, "alice", ids=[everyone.id[:8]])
+    check(rc != 0 and receipts(everyone.id) == ["carol"], "the sender cannot receipt its own message")
+    mixed = send(t_alice, "alice", "second task for bob", to="bob")
+    o, e, rc = run(chat.cmd_ack, "carol", ids=[mixed.id[:8], everyone.id[:8]])
+    check(rc != 0 and receipts(mixed.id) == [] and "already acked" in o,
+          "a refused id fails the call without hiding the result for the other id")
+
+    # the rule lives where the receipt is made: a future caller that forgets the check
+    # must not be able to write one either
+    for who, why in (("carol", "a non-addressee"), ("alice", "the sender")):
+        try:
+            chat._emit_ack(FileBusTransport(d, "relay", who), who, mixed)
+            check(False, f"_emit_ack refuses {why} even when the caller does not check")
+        except ValueError:
+            check(receipts(mixed.id) == [], f"_emit_ack refuses {why} even when the caller does not check")
+
+    # receipts written BEFORE this fix stay on the bus: delivered must mark them
+    t_carol = FileBusTransport(d, "relay", "carol")
+    t_carol.send(Message.new(from_="carol", to="alice", body="", kind="ack", reply_to=mixed.id))
+    o, e, rc = run(chat.cmd_delivered, "alice", id=mixed.id[:8], json=False)
+    check("carol" in o and "NOT an addressee" in o, "delivered: a receipt from a non-addressee is marked as one")
+    check("no receipt from an addressee" in o, "delivered: says so when only non-addressees have receipted")
+    run(chat.cmd_ack, "bob", ids=[mixed.id[:8]])
+    o, e, rc = run(chat.cmd_delivered, "alice", id=mixed.id[:8], json=False)
+    bob_line = [line for line in o.splitlines() if line.strip().startswith("bob")]
+    check(len(bob_line) == 1 and "NOT an addressee" not in bob_line[0] and "no receipt from an addressee" not in o,
+          "CONTROL: the addressee's receipt is listed unmarked beside the marked one")
+
+
 def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="securedchat-test-"))
     try:
@@ -1442,6 +1518,7 @@ def main() -> int:
         test_addressing_and_owed(root)
         test_broadcast_literal_footgun(root)
         test_codex_review_recv_ack(root)
+        test_manual_ack_addressee(root)
     finally:
         _rm(root)
     print()
