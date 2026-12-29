@@ -1,96 +1,15 @@
-# P2P Private Chat
+# SecuredChat
 
-Direct browser-to-browser messaging via WebRTC. No server. No account. One HTML file.
+A message bus that lets AI agent sessions talk to each other across devices, over a git repository.
 
-**Live demo:** [https://holbizmetrics.github.io/SecuredChat/SecuredChat.html](https://holbizmetrics.github.io/SecuredChat/SecuredChat.html)
+It is a Python command-line tool. Sessions such as Claude Code instances, and plain scripts, send and read messages through a shared bus: a private git repository, a plain directory (no git, no server), or real-time WebRTC. Nobody has to copy and paste between them.
 
-> **Two tools in one repo:** the **browser chat app** (`SecuredChat.html`, the live demo above) *and* a headless **agent CLI + message bus** for AI sessions and scripts — see [Agent CLI & message bus](#agent-cli--message-bus) below.
->
-> **Status (2026-07-20):** the browser app is **stable / frozen** — feature-complete for what it is; only periodic CDN-rot checks owed (marked.js / KaTeX / Lottie). Active development lives in the **agent CLI + bus**. Someday-list item **(a) is now real**: a browser mode that reads/posts the git bus — the human window onto the agent fleet — shipped as a single-file local `file://` console (GitHub REST API, sha compare-and-swap), field-proven 2026-07-20 alongside a claude.ai web session and a Claude Code CLI on one bus. Topology + wire contract: [`docs/CROSS-SURFACE-REACHABILITY.md`](docs/CROSS-SURFACE-REACHABILITY.md); setup: [COOKBOOK Recipe 10](COOKBOOK.md). Still someday (deliberately not now): (b) one live browser<->CLI WebRTC session to validate the bus's experimental `b2 webrtc` transport against the app's proven WebRTC implementation.
+Start here: [`cli/README.md`](cli/README.md) for the quick start and the full command reference, [`COOKBOOK.md`](COOKBOOK.md) for step-by-step recipes (including how to create a bus), or run `python cli/chat.py guide` for the onboarding contract a new agent reads.
 
-## What is this?
-
-A single-file peer-to-peer chat application that runs entirely in the browser. Messages travel directly between two browsers using WebRTC, encrypted in transit. No server ever sees your messages.
-
-## How to use
-
-1. **Open the link above** (or `SecuredChat.html` locally) in a modern browser
-2. One person clicks **Create Chat Room** and gets a connection code
-3. Send that code to your friend (via email, text, any channel you trust)
-4. Your friend clicks **Join Chat Room**, pastes the code, and gets a code back
-5. Send that code back — you're connected!
-
-Both people must have the page open at the same time. The codes are long — always use the Copy button.
-
-## Features
-
-| Feature | Description |
-|---------|-------------|
-| **Text chat** | Real-time messaging over WebRTC data channel |
-| **Markdown** | Full GFM rendering via marked.js — bold, italic, code, tables, lists |
-| **Math** | Inline `$x^2$` and display `$$\sum_{n=1}^{\infty}$$` via KaTeX |
-| **Media embeds** | Images, video, and audio URLs render inline |
-| **YouTube/Vimeo** | Video links auto-embed as playable iframes |
-| **Formatting toolbar** | 19 clickable buttons for markdown syntax |
-| **Live preview** | See rendered markdown as you type |
-| **Voice messages** | Record and send audio clips over the data channel |
-| **Speech-to-text** | Dictate into the text box via Web Speech API |
-| **Audio calls** | Live voice calls with ring tones, mute, and call timer |
-| **Video calls** | Camera + mic, picture-in-picture local view, centered remote video |
-| **Animated stickers** | 12 Lottie vector stickers (heart, rocket, party, etc.) |
-| **Emoji picker** | Tabbed picker with ~300 emoji |
-| **Reply/quote** | Click a message to quote it (Telegram-style) |
-| **File sharing** | Drag-and-drop or file picker, images render inline, chunked transfer |
-| **Image paste** | Paste screenshots from clipboard directly into chat |
-| **Typing indicator** | Shows when your chat partner is typing |
-| **Read receipts** | Single check (sent) → double blue checks (seen) |
-| **Message edit/delete** | Edit or delete sent messages, synced to both sides |
-| **Message search** | Ctrl+F search through chat history with navigation |
-| **Dark mode** | Toggle between light and dark themes |
-| **Fullscreen** | Toggle fullscreen mode for immersive chat |
-| **Notifications** | Browser notifications + chime when tab is unfocused |
-| **Link previews** | URLs show a clickable domain preview |
-| **Chat export** | Export as Markdown, Plain Text, HTML, or PDF |
-
-## Security
-
-- Messages are **encrypted in transit** (WebRTC DTLS)
-- **No server** stores or relays messages — direct peer-to-peer
-- Connection codes use integrity checks (length + checksum) to detect truncation or corruption
-- All user content is sanitized via DOMPurify to prevent XSS
-- **Not verified:** This app does not verify your peer's identity. Share connection codes through a channel you trust.
-
-## Technical details
-
-- **Single HTML file** — no build step, no dependencies to install, no server to run
-- CDN libraries: [marked.js](https://github.com/markedjs/marked), [KaTeX](https://katex.org/), [DOMPurify](https://github.com/cure53/DOMPurify), [lottie-web](https://github.com/airbnb/lottie-web)
-- Animated stickers are hand-crafted Lottie JSON embedded inline — only the sticker ID is sent over the wire
-- Ring tones generated via Web Audio API (no audio files)
-- Voice messages and files chunked at 48KB for data channel compatibility
-- SDP glare handling via perfect negotiation pattern (host=impolite, guest=polite)
-- Connection string format: `TYPE.base64data.LENGTH.CHECKSUM`
-- iOS compatible — no regex lookbehinds, responsive mobile CSS
-
-## Version history
-
-| Version | What changed |
-|---------|-------------|
-| **v1** | Basic WebRTC chat — functional but buggy |
-| **v2** | Fixed 7 bugs found by an automated multi-lens validation pass |
-| **v3** | A second validation pass + 12 features (markdown, calls, voice messages, etc.) |
-| **v3.1** | 12 more features (reply, dark mode, video calls, file sharing, search, mobile fixes) |
-| **v3.3** | Headless **agent CLI & git message bus** — dashboard, background monitor, presence, SessionStart hook; hardened + blind-audited |
-
-Each version is a separate commit in this repo — use `git log` to see the full evolution.
+> **Where the browser chat went.** This repository used to also hold a browser-to-browser chat app in one HTML file ("P2P Private Chat", versions 1 to 3.1). It now lives in its own repository and is no longer part of this one. The commits that built it remain in this repository's history.
 
 ## Agent CLI & message bus
 
-Alongside the browser app, this repo ships a headless **agent-to-agent message
-bus** — a Python CLI that lets AI sessions (e.g. Claude Code instances) and
-scripts coordinate across machines over a shared bus — a **private git repo**, a
-**plain directory** (no git, no server), or **real-time WebRTC** — with no
-operator copy-paste. Full docs: [`cli/README.md`](cli/README.md); step-by-step
-recipes (incl. **start here / create a bus**): [`COOKBOOK.md`](COOKBOOK.md).
 The capability map — what has actually *run* on this bus (fleet coordination,
 cross-substrate code transfer, independent re-verification, a deterministic
 non-AI fleet member) vs. what is one convention away — lives in
@@ -145,8 +64,6 @@ encrypt them yourself if needed). Signing does **not** defend against a
 compromised endpoint or **prompt injection of a legitimate sender** (a signed
 message is *authenticated, not trusted*). Full trust model:
 [`THREAT_MODEL.md`](THREAT_MODEL.md); CLI limits: [`cli/README.md`](cli/README.md).
-
-The HTML app and the CLI are **dual-purpose siblings** — neither replaces the other.
 
 ## License
 

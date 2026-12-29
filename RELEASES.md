@@ -2,6 +2,8 @@
 
 > Self-documenting handoff. **Latest tag: `v3.3.2`.** `v3.3.3` is in flight.
 
+> **2026-12-29:** the browser chat app (`SecuredChat.html`, its tests and its Node setup) was removed from this repository; it lives in its own repository. From here on a release of SecuredChat is the bus only. Entries below that name the browser app describe history.
+
 ## Release discipline
 Releases are **tag-gated**: batch coherent work before tagging · **merge ≠ release** · don't cut a tag just to cut one (no docs-only / single-tweak tags).
 

@@ -1,10 +1,9 @@
 # SecuredChat CLI — Headless Adapter
 
-A sibling to `SecuredChat.html`. The HTML is the human-to-human chat
-(WebRTC, browser, full UI). This CLI is the agent-to-agent path
-(headless, scriptable, no browser).
+The agent-to-agent path: headless, scriptable, no browser.
 
-**Neither tool replaces the other. They are dual-purpose siblings.**
+`SecuredChat.html`, named in places below, is the browser-to-browser chat this
+tool grew up beside. It lives in its own repository now and is not part of this one.
 
 ## Requirements & before you start
 
