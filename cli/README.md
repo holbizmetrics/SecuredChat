@@ -209,6 +209,9 @@ python cli/chat.py watch
   - Fresh identities (no cursor anywhere) **anchor at HEAD** instead of
     replaying the room's whole history as pending — loudly, with a count.
     `--from-start` replays the full history instead.
+    A first read never moves the cursor past a message it showed: mail
+    addressed to you stays pending until `mark-seen`, and a small room is
+    shown whole with no cursor written.
   - `--exclude-self` — skip messages where `from == identity` (suppress
     self-echo for production watchers).
   - `--summary` — one-line preview per message: `ID8  FROM  KIND  BODY[:W]`.
