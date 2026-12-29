@@ -34,6 +34,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import provenance  # noqa: E402
+from bus_monitor import sender_text  # noqa: E402
 from transport import GitBusTransport, Message  # noqa: E402
 
 IS_WIN = os.name == "nt"
@@ -176,7 +178,7 @@ def apply_filter(messages: list[Message], identity: str, me_only: bool, text: st
     return out
 
 
-def render(messages, *, identity, room, me_only, text_filter, new_ids, poll, cols, rows, online=None):
+def render(messages, *, identity, room, me_only, text_filter, new_ids, poll, cols, rows, online=None, relays=None):
     """Return (frame_str, shown_list, start_index). shown_list[i] is the message
     displayed at row number start_index+i."""
     fmsgs = apply_filter(messages, identity, me_only, text_filter)
@@ -202,6 +204,9 @@ def render(messages, *, identity, room, me_only, text_filter, new_ids, poll, col
         mark = "*" if is_new else " "
         prefix = f"{i:>3}{mark} {t}  {frm:<13}-> {to:<9} {kind:<7} "
         suffix = "  <- NEW" if is_new else ""
+        if relays is not None:
+            how = relays.find(m)[1]
+            suffix += "  !RELAY MISMATCH" if how == "mismatch" else "  (relayed)" if how else ""
         body = (m.body or "").replace("\n", " ").replace("\r", " ")
         avail = max(0, cols - len(prefix) - len(suffix))
         if len(body) > avail:
@@ -213,7 +218,7 @@ def render(messages, *, identity, room, me_only, text_filter, new_ids, poll, col
     return "\n".join(lines), shown, start_index
 
 
-def show_detail(m: Message, kr: KeyReader) -> None:
+def show_detail(m: Message, kr: KeyReader, sender: str = "") -> None:
     cls()
     hdr = f"[{m.from_}" + (f"->{m.to}" if m.to else " ->(all)")
     if m.reply_to:
@@ -222,6 +227,7 @@ def show_detail(m: Message, kr: KeyReader) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(m.ts)) if m.ts else "?"
     print(hdr)
     print(ts)
+    print(f"sender: {sender or 'unsigned, name not authenticated'}")
     print("-" * 60)
     print(m.body)
     print("-" * 60)
@@ -297,7 +303,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.once:
         frame, _, _ = render(messages, identity=identity, room=room, me_only=me_only,
                              text_filter=text_filter, new_ids=new_ids, poll=args.poll,
-                             cols=cols, rows=rows, online=online_str(t))
+                             cols=cols, rows=rows, online=online_str(t),
+                             relays=provenance.load_relays(t.root, room))
         print(frame)
         return 0
 
@@ -327,7 +334,8 @@ def main(argv: list[str] | None = None) -> int:
                 frame, shown, start = render(
                     messages, identity=identity, room=room, me_only=me_only,
                     text_filter=text_filter, new_ids=new_ids, poll=args.poll,
-                    cols=cols, rows=rows, online=online_str(t))
+                    cols=cols, rows=rows, online=online_str(t),
+                    relays=provenance.load_relays(t.root, room))
                 sys.stdout.write(frame)
                 sys.stdout.flush()
 
@@ -356,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
                     if s.isdigit() and shown:
                         idx = int(s) - start
                         if 0 <= idx < len(shown):
-                            show_detail(shown[idx], kr)
+                            show_detail(shown[idx], kr, sender_text(t, shown[idx]))
                     continue
                 # any other key: ignore, loop redraws
     except KeyboardInterrupt:
