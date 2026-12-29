@@ -37,6 +37,9 @@ jobs:
           git config --global user.email "ci@securedchat"
           git config --global user.name "ci"
           python cli/test_chat.py
+          python cli/test_bus_receive_files.py
+          python cli/test_bus_receive_binary.py
+          python cli/test_bus_receive_sealed.py
 
       - name: Upload screenshots
         if: always()
