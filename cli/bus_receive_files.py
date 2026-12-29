@@ -30,6 +30,10 @@ unaffected.
   everything after BEGIN with whitespace stripped, and the decoded LENGTH is asserted
   against `bytes=` before the hash is considered.
 
+SEALED MESSAGES (added 2026-12-29): a sender may wrap the whole message in an integrity seal,
+`[SEAL-OPEN <chars>c sha256:<12 hex>]` ... `[SEAL-END]`. The seal is checked and taken off first, so a
+sealed transfer is read exactly like an unsealed one; a damaged seal is refused and nothing is written.
+
 Provenance: generalized 2026-07-21 from session a7d4ea17's proven one-shot receiver
 (the 19/19 deterministic-terminal interop transfers). Corpus: test_bus_receive_files.py.
 
@@ -60,6 +64,23 @@ HEADER_RE = re.compile(
 # Opt-in binary transport. Absent => raw utf-8 payload, exactly as before.
 ENCODING_RE = re.compile("encoding=([A-Za-z0-9_-]+)")
 BEGIN_MARKER = "-----BEGIN FILE-----\n"
+END_MARKER = "-----END FILE-----"
+SEAL_RE = re.compile(r"\A\[SEAL-OPEN ([0-9]{1,9})c sha256:([0-9a-f]{12})\]\n(.*)\n\[SEAL-END\]\s*\Z", re.S)
+
+
+def unseal(body):
+    """(text inside an intact outer seal, None), (body, None) if unsealed, (None, reason) if damaged."""
+    if not body.startswith("[SEAL-OPEN"):
+        return body, None
+    seal = SEAL_RE.match(body)
+    if not seal:
+        return None, "seal incomplete or not readable"
+    inner = seal.group(3)
+    if len(inner) != int(seal.group(1)):
+        return None, f"seal damaged: {len(inner)} characters, {seal.group(1)} declared"
+    if hashlib.sha256(inner.encode("utf-8", "surrogatepass")).hexdigest()[:12] != seal.group(2):
+        return None, "seal damaged: hash does not match"
+    return inner, None
 
 
 def jail_reject_reason(relpath):
@@ -94,6 +115,9 @@ def receive(log_path, staging_dir, from_identity=None):
         if from_identity and message.get("from") != from_identity:
             continue
         msg_id = str(message.get("id", "?"))[:8]
+        body, damage = unseal(body)
+        if damage:
+            fail.append((msg_id, "?", damage)); continue
         header = HEADER_RE.search(body)
         if not header:
             fail.append((msg_id, "?", "header unparseable")); continue
@@ -105,11 +129,9 @@ def receive(log_path, staging_dir, from_identity=None):
         if begin < 0:
             fail.append((msg_id, relpath, "no BEGIN marker")); continue
         # NB: HEADER_RE's match ENDS at bytes=<n>, so encoding= lives OUTSIDE
-        # header.group(0). Search the header LINE. (Got this wrong first pass:
-        # the branch silently never ran and every binary case fell through to
-        # the raw path -- caught only because the corpus asserted the reason.)
-        header_line = body[:body.find(chr(10))] if chr(10) in body else body
-        enc_m = ENCODING_RE.search(header_line)
+        # header.group(0): read the rest of the line the header STANDS ON. It need not
+        # be the first line of the body (a seal or a covering note can come before it).
+        enc_m = ENCODING_RE.search(body[header.end():].split("\n", 1)[0])
         encoding = (enc_m.group(1).lower() if enc_m else "raw")
         # `encoding=utf-8` is ALREADY the live wire contract -- 21 real transfers on
         # the bus carry it, and the shipped corpus emits it. Treating it as unknown
@@ -122,7 +144,8 @@ def receive(log_path, staging_dir, from_identity=None):
             # base64 cannot collide with the marker text, so length-delimiting the
             # TRANSPORT is unnecessary; instead the DECODED length is asserted against
             # bytes= before the hash is considered. Same trust shape, real artifact.
-            raw_text = body[begin + len(BEGIN_MARKER):]
+            # The closing marker is part of the wire contract and cannot occur in base64.
+            raw_text = body[begin + len(BEGIN_MARKER):].split(END_MARKER, 1)[0]
             try:
                 payload = base64.b64decode("".join(raw_text.split()), validate=True)
             except Exception as e:
