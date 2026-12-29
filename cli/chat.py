@@ -1036,7 +1036,14 @@ def cmd_leases(args: argparse.Namespace) -> None:
 
 def _emit_ack(t, identity: str, target: Message) -> None:
     """Send a delivery receipt for `target`: kind=ack, addressed to its sender,
-    reply_to = the acked message's id. Empty body — the receipt IS the payload."""
+    reply_to = the acked message's id. Empty body — the receipt IS the payload.
+
+    The rule "only an addressee may receipt" is enforced HERE, where the receipt is
+    made, not only by each caller: on 2026-12-28 two of three callers checked it and
+    the third did not. Callers still check first so they can say why in their own
+    words; this is the backstop for the caller that forgets."""
+    if not _ack_eligible(identity, target):
+        raise ValueError(f"{identity} may not receipt {target.id[:8]} (from {target.from_}, to {target.to})")
     m = Message.new(from_=identity, to=target.from_, body="", kind="ack", reply_to=target.id)
     _room, _bus = _sig_ctx(t)
     _maybe_sign(identity, m, room=_room, bus=_bus)
@@ -1073,6 +1080,16 @@ def cmd_ack(args: argparse.Namespace) -> None:
             failed = True
             continue
         target = matches[0]
+        # Review 2026-12-28: the manual verb skipped _ack_eligible, which both
+        # `recv --ack` paths apply. Observed: alice sends --to bob, carol runs
+        # `ack <id>`, exit 0, and `delivered` reports "acknowledged by: carol" --
+        # a receipt that says the message arrived, from a session it was never for.
+        if not _ack_eligible(identity, target):
+            why = ("it is your own message" if target.from_ == identity
+                   else f"it is not addressed to {identity} (to: {target.to})")
+            print(f"no receipt written for {target.id[:8]}: {why}", file=sys.stderr)
+            failed = True
+            continue
         # Codex review 2026-12-11 (F5): a repeated manual ack wrote a second receipt.
         # Dedup against this identity's prior receipts, same as `recv --ack`.
         if target.id in prior:
@@ -1110,9 +1127,18 @@ def cmd_delivered(args: argparse.Namespace) -> None:
     if not acks:
         print(f"{target.id[:8]} — not yet acknowledged")
         return
+    # Receipts already on a bus cannot be unwritten, and one from a session the
+    # message was never for says nothing about delivery -- so mark it, and say so
+    # when no addressee has receipted at all. (--json stays the raw receipts.)
     print(f"{target.id[:8]} acknowledged by:")
+    from_addressee = 0
     for a in acks:
-        print(f"  {a.from_:<16} {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(a.ts))}")
+        addressee = _addressed_to(a.from_, target.to) and a.from_ != target.from_
+        from_addressee += addressee
+        mark = "" if addressee else f"  NOT an addressee (message to: {target.to})"
+        print(f"  {a.from_:<16} {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(a.ts))}{mark}")
+    if not from_addressee:
+        print(f"  no receipt from an addressee of {target.id[:8]}")
 
 
 def cmd_guide(args: argparse.Namespace) -> None:
