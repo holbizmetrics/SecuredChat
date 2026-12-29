@@ -1414,6 +1414,84 @@ def test_codex_review_recv_ack(root: Path) -> None:
         chat.CURSOR_DIR, chat.FRESH_REPLAY_MAX = old_cursor_dir, old_max
 
 
+def test_first_read_keeps_messages(root: Path) -> None:
+    """A first read must never move the cursor past a message it showed.
+
+    Review 2026-12-29 (Astra fa067987; reproduced by two more sessions): a new identity's
+    first read wrote the cursor at HEAD, so what that read had just shown was gone on the
+    next read -- after a `--summary` preview, and also after a plain recv."""
+    print("\n== first read keeps its messages (review 2026-12-29) ==")
+    import contextlib
+    import io
+    from argparse import Namespace
+
+    old_cursor_dir, old_max = chat.CURSOR_DIR, chat.FRESH_REPLAY_MAX
+    chat.CURSOR_DIR = root / "firstread-cursors"
+
+    def bus(name: str):
+        d = make_file_bus(root, name)
+        return d, FileBusTransport(d, "relay", "alice")
+
+    def read(d, identity: str, **kw) -> str:
+        base = dict(bus=str(d), room="relay", identity=identity, transport="file",
+                    id=None, since=None, addressed_to_me=True, exclude_self=True,
+                    summary=False, summary_width=80, json=False, ack=False,
+                    verify_from="off", verify_sig="off", from_start=False)
+        base.update(kw)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            chat.cmd_recv(Namespace(**base))
+        return out.getvalue()
+
+    try:
+        # 1. small room, one direct message: preview, then the normal read.
+        d, alice = bus("firstread-small")
+        send(alice, "alice", "direct-1", to="bob")
+        check("1 pending" in read(d, "bob", summary=True), "small room: the preview shows the message")
+        check("direct-1" in read(d, "bob"), "small room: the read after the preview still returns it")
+        check("direct-1" in read(d, "bob"), "small room: and so does a second plain read")
+        # 2. small room, broadcast.
+        send(alice, "alice", "broadcast-1")
+        read(d, "dana", summary=True)
+        check("broadcast-1" in read(d, "dana"), "small room: a broadcast survives the preview too")
+        # 3. two plain reads in a row, no preview at all.
+        d, alice = bus("firstread-plain")
+        send(alice, "alice", "direct-2", to="erin")
+        check("direct-2" in read(d, "erin") and "direct-2" in read(d, "erin"),
+              "two plain reads in a row both return the message (no mark-seen was run)")
+        # 4. big room: old broadcasts, then mail for this identity, then a later broadcast.
+        chat.FRESH_REPLAY_MAX = 3
+        d, alice = bus("firstread-big")
+        for n in range(6):
+            send(alice, "alice", f"old-noise-{n}")
+        send(alice, "alice", "direct-3", to="finn")
+        send(alice, "alice", "later-broadcast")
+        first = read(d, "finn", summary=True)
+        check("1 pending" in first and "direct-3" in first and "old-noise" not in first,
+              "big room: the preview shows the direct message and skips the old broadcasts")
+        check("nothing shown here is lost" in first, "big room: the notice says where the cursor went")
+        second = read(d, "finn")
+        check("direct-3" in second, "big room: the read after the preview still returns the direct message")
+        check("old-noise" not in second, "CONTROL: old broadcasts from before it are NOT replayed")
+        check("later-broadcast" in second, "big room: a broadcast after it is not lost either")
+        # 5. big room, nothing addressed: the anchor still goes to HEAD, and new mail arrives after it.
+        nothing = read(d, "gus", summary=True)
+        check("anchored at HEAD" in nothing and "0 pending" in nothing,
+              "CONTROL: nothing addressed -> anchored at HEAD, no backlog replay")
+        send(alice, "alice", "new-broadcast")
+        send(alice, "alice", "direct-4", to="gus")
+        after = read(d, "gus")
+        check("new-broadcast" in after and "direct-4" in after and "old-noise" not in after,
+              "CONTROL: after that anchor, new broadcasts and new mail are seen, old noise is not")
+        # 6. mark-seen is what clears a message.
+        last = [m for m in alice.recv(since_id=None) if m.body == "direct-4"][0]
+        with contextlib.redirect_stdout(io.StringIO()):
+            chat.cmd_mark_seen(Namespace(bus=str(d), room="relay", identity="gus", transport="file", id=last.id[:8]))
+        check("direct-4" not in read(d, "gus"), "CONTROL: after mark-seen the message is no longer pending")
+    finally:
+        chat.CURSOR_DIR, chat.FRESH_REPLAY_MAX = old_cursor_dir, old_max
+
+
 def test_manual_ack_addressee(root: Path) -> None:
     """Review 2026-12-28 (AI-Models, after Astra's M04 question "can an acknowledgement
     arrive from the wrong session?"). Observed on 6dd379c: alice sends --to bob, carol
@@ -1518,6 +1596,7 @@ def main() -> int:
         test_addressing_and_owed(root)
         test_broadcast_literal_footgun(root)
         test_codex_review_recv_ack(root)
+        test_first_read_keeps_messages(root)
         test_manual_ack_addressee(root)
     finally:
         _rm(root)
