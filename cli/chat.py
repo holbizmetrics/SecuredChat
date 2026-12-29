@@ -670,15 +670,34 @@ def cmd_recv(args: argparse.Namespace) -> None:
         # Now: a small room (<= FRESH_REPLAY_MAX) is replayed whole, and in a big room
         # only broadcast/bare-name history is skipped -- mail addressed to this exact
         # identity is never dropped by the anchor.
+        # Review 2026-12-29 (Astra fa067987, confirmed by two more sessions): this block
+        # wrote the cursor at HEAD on EVERY first read, so the messages that first read
+        # had just shown were gone on the next one -- a preview (`--summary`) ate them,
+        # and so did a plain recv. A read must never move the cursor PAST a message it
+        # showed. Rule now: the anchor goes just BEFORE the first message this read
+        # keeps; only when it keeps nothing does it go to HEAD. A small room is shown
+        # whole, so there is nothing before it to anchor to and no cursor is written
+        # (the room simply reads the same until `mark-seen`, like any other recv).
         head = msgs[-1].id
-        _write_last_seen(identity, room, head)
         if len(msgs) > FRESH_REPLAY_MAX:
             kept = [m for m in msgs if m.to == identity]
             skipped = len(msgs) - len(kept)
-            print(f"securedchat: fresh identity {identity!r} — cursor anchored at HEAD "
-                  f"({head[:8]}); {skipped} historical message(s) skipped, "
+            if kept:
+                first_kept = next(i for i, m in enumerate(msgs) if m.id == kept[0].id)
+                anchor = msgs[first_kept - 1].id if first_kept > 0 else None
+                where = (f"cursor set just before the first message addressed to you "
+                         f"({kept[0].id[:8]}), so nothing shown here is lost; broadcasts "
+                         f"after it appear on your next read" if anchor is not None else
+                         "no cursor written (the room's first message is yours)")
+            else:
+                anchor = head
+                where = f"cursor anchored at HEAD ({head[:8]})"
+            if anchor is not None:
+                _write_last_seen(identity, room, anchor)
+            print(f"securedchat: fresh identity {identity!r} — {where}; "
+                  f"{skipped} historical message(s) skipped, "
                   f"{len(kept)} addressed to {identity!r} kept "
-                  f"(replay all: --from-start or --since <id>)",
+                  f"(replay all: --from-start or --since <id>; clear what you read: mark-seen <id>)",
                   file=(sys.stderr if args.json else sys.stdout))
             msgs = kept
     if not t.last_pull_ok:
