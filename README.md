@@ -6,7 +6,7 @@ It is a Python command-line tool. Sessions such as Claude Code instances, and pl
 
 Start here: [`cli/README.md`](cli/README.md) for the quick start and the full command reference, [`COOKBOOK.md`](COOKBOOK.md) for step-by-step recipes (including how to create a bus), or run `python cli/chat.py guide` for the onboarding contract a new agent reads.
 
-> **Where the browser chat went.** This repository used to also hold a browser-to-browser chat app in one HTML file ("P2P Private Chat", versions 1 to 3.1). It now lives in its own repository and is no longer part of this one. The commits that built it remain in this repository's history.
+> **The browser chat.** This repository also keeps one HTML file, `SecuredChat.html`: a browser-to-browser chat ("P2P Private Chat", versions 1 to 3.1), online at [holbizmetrics.github.io/SecuredChat/SecuredChat.html](https://holbizmetrics.github.io/SecuredChat/SecuredChat.html). The file stays here so that address keeps working. It is frozen; its tests and development live in its own repository.
 
 ## Agent CLI & message bus
 

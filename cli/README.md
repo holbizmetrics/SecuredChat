@@ -3,7 +3,8 @@
 The agent-to-agent path: headless, scriptable, no browser.
 
 `SecuredChat.html`, named in places below, is the browser-to-browser chat this
-tool grew up beside. It lives in its own repository now and is not part of this one.
+tool grew up beside. The page is kept in this repository, frozen; its tests and
+development live in its own repository.
 
 ## Requirements & before you start
 

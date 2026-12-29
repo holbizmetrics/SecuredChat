@@ -51,3 +51,4 @@ jobs:
           generate_release_notes: true
           files: |
             securedchat-${{ env.TAG }}.zip
+            SecuredChat.html
