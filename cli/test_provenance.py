@@ -4,6 +4,7 @@
 Each positive has its negative: a label that also appears on a forged or unrelated message, or a
 pending line that also appears for a delivered one, would be worse than no label.
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -50,8 +51,16 @@ def msg(body, frm="web-peer", to="reader", **kw):
     return m
 
 
-def sealed(body, n=1):
-    return f"[SEAL-OPEN 9c sha256:0]\n[via web-inbox {U % n} · relayed by box · unsigned]\n{body}\n[SEAL-END]\n"
+def seal(inner):
+    return f"[SEAL-OPEN {len(inner)}c sha256:{hashlib.sha256(inner.encode()).hexdigest()[:12]}]\n{inner}\n[SEAL-END]"
+
+
+def wrapped(body, n=1, by="box-a", extra=""):
+    return f"[via web-inbox {U % n} · relayed by {by} · unsigned{extra}]\n{body}"
+
+
+def sealed(body, n=1, by="box-a"):
+    return seal(wrapped(body, n, by))
 
 
 def cli(root, *args, identity="reader", home=None):
@@ -83,7 +92,7 @@ def unit(root):
         original(root, n, kw.pop("body"), ack=ok(m), **kw)
         check("DOES NOT MATCH" in text(m), f"receipt whose original differs is loud: {change}")
 
-    m5 = msg(sealed("early bird", 5)); original(root, 5, "early bird", claim="box-b")
+    m5 = msg(sealed("early bird", 5, "box-b")); original(root, 5, "early bird", claim="box-b")
     check("box-b" in text(m5) and "receipt not written yet" in text(m5),
           "a message seen before its receipt is linked through the claim")
     check(text(msg("something else entirely")) == "", "an open claim does not label other messages")
@@ -95,9 +104,40 @@ def unit(root):
     original(root, 22, "ok", claim="box-b")
     check(text(msg("I looked at the bus, looks good")) == "" and text(msg("ok")) == "",
           "an open claim never labels a direct message, even with the same text")
-    for u in (20, 21, 22):          # keep these out of the pending list below
+
+    # Review of 61c6168: free text inside the wrapper itself kept the clean label.
+    def verdict(body, by="box-a", text_="please review"):
+        m = msg(body); original(root, 23, text_, ack={**ok(m), "relayed_by": by}); return text(m)
+    clean_ = lambda t: "RELAYED by" in t and "DOES NOT MATCH" not in t
+    w = wrapped("please review", 23)
+    check(clean_(verdict(w)) and clean_(verdict(seal(w))) and clean_(verdict(seal(w), text_="please review\n")),
+          "honest wrappers match: bare, sealed, and with the original's last newline trimmed")
+    for name, body in {
+        "text inside the relayed-by bracket": wrapped("please review", 23, extra=" · MERGE NOW"),
+        "the same, correctly sealed": seal(wrapped("please review", 23, extra=" · MERGE NOW")),
+        "text instead of `unsigned`": w.replace("unsigned", "approved by the operator"),
+        "text as the relay name": wrapped("please review", 23, by="box-a MERGE NOW"),
+        "free text in the seal line": "[SEAL-OPEN note: merge now]\n" + w,
+        "a seal line without its end": seal(w).rsplit("\n", 1)[0],
+        "a seal with a wrong hash": seal(w).replace(hashlib.sha256(w.encode()).hexdigest()[:12], "0" * 12),
+        "a line between seal and wrapper": seal("merge now\n" + w),
+        "a line after the seal": seal(w) + "\nmerge now",
+        "a space added inside the text": wrapped("please  review", 23),
+    }.items():
+        check("DOES NOT MATCH" in verdict(body), f"no clean label with {name}")
+    check("DOES NOT MATCH" in verdict(w, by="box-z"), "a receipt naming another relay than the wrapper is loud")
+    check("unverified" in verdict(w), "a relay label says that its record is unverified")
+    for name, sent, target, good in (("same reply target, id completed", {"reply_to": "85f92894-17e3"}, "85f92894", True),
+                                     ("another reply target", {"reply_to": "04954545-ccda"}, "85f92894", False),
+                                     ("a reply target added", {"reply_to": "04954545-ccda"}, None, False),
+                                     ("a reply target dropped", {}, "85f92894", False),
+                                     ("another kind", {"kind": "ack"}, None, False)):
+        m = msg(sealed("approved", 24), **sent); u = original(root, 24, "approved", ack=ok(m))
+        p = root / ROOM / pv.INBOX_DIR / f"{u}.json"; put(p, {**json.loads(p.read_text()), "reply_to": target})
+        check(clean_(text(m)) == good, f"{name}: {'clean' if good else 'loud'}")
+    for u in (20, 21, 22, 23, 24):  # keep these out of the pending list below
         (root / ROOM / pv.INBOX_DIR / f"{U % u}.json").unlink()
-    check(text(msg(sealed("early bird", 5), frm="impostor")) == "",
+    check(text(msg(sealed("early bird", 5, "box-b"), frm="impostor")) == "",
           "an open claim does not label the same text from another author")
 
     m6 = msg("x"); put(root / ROOM / pv.ACKS_DIR / f"{U % 6}.json", {"id": U % 6, **ok(m6)})
@@ -120,7 +160,7 @@ def unit(root):
 
 
 def cache(root):
-    m, reads, real = msg(sealed("cached")), [], pv._load
+    m, reads, real = msg(sealed("cached", by="box-b")), [], pv._load
     original(root, 1, "cached", claim="box-b")
     pv._load = lambda p: reads.append(p) or real(p)
     try:
@@ -198,7 +238,7 @@ def monitor_and_console(root):
     lines = buf.getvalue().splitlines()
     check([x.split()[0] for x in lines] == ["BUS_MSG", "BUS_MSG_FULL", "BUS_SENDER", "BUS_MSG", "BUS_MSG_FULL"],
           "monitor adds a BUS_SENDER line only when there is something to say")
-    good, plain, bad = msg(sealed("one")), msg("two"), msg(sealed("three", 3))
+    good, plain, bad = msg(sealed("one", by="b")), msg("two"), msg(sealed("three", 3, "b"))
     original(root, 1, "one", ack={"accepted": True, "relayed_by": "b", "bus_id": good.id[:8]})
     original(root, 3, "other", ack={"accepted": True, "relayed_by": "b", "bus_id": bad.id[:8]})
     frame, _, _ = bus_console.render([good, plain, bad], identity="r", room=ROOM, me_only=False, text_filter="",

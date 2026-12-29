@@ -16,10 +16,12 @@ TWO QUESTIONS, answered from structured records and never from message text (any
 
 WHAT A LABEL DOES NOT MEAN. "signed by key X" says which pinned key signed the message, not that
 the content is true or that the operator approved it. A relay record is an ordinary file in a repo
-every member can write, so it is evidence, not proof.
+every member can write, so it is evidence, not proof, and the label says "unverified": anyone with
+write access could name a relay that never touched the message.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -50,13 +52,24 @@ def _load(path: Path) -> dict | None:
     return d if isinstance(d, dict) else None
 
 
-def _norm(s) -> str:
-    return " ".join(str(s or "").split())
+# Exactly what the relay adds around the original text: one provenance line, and usually a seal whose
+# length and hash cover everything between its two lines. No part of it may hold free text: whatever
+# is accepted here unread would be shown to a reader under a clean label (review of 61c6168).
+_SEALED = re.compile(r"\A\[SEAL-OPEN ([0-9]{1,9})c sha256:([0-9a-f]{12})\]\n(.*)\n\[SEAL-END\]\n?\Z", re.S)
+_WRAPPER = re.compile(r"\A\[via web-inbox ([0-9a-f-]{36}) · relayed by ([A-Za-z0-9._-]{1,80}) · unsigned\]\n(.*)\Z", re.S)
 
 
-# Exactly what the relay adds around the original text: an optional seal, one provenance line.
-_WRAPPER = re.compile(r"\A(?:\[SEAL-OPEN [^\]\n]*\]\s*)?\[via web-inbox ([0-9a-f-]{36}) · relayed by [^\]\n]*\]"
-                      r"[ \t]*\n(.*?)(?:\n\[SEAL-END\]\s*)?\Z", re.S)
+def unwrap(body) -> tuple[str, str, str] | None:
+    """(inbox uuid, relay name, text) if `body` is exactly a relay's wrapper, else None."""
+    inner = str(body or "")
+    s = _SEALED.match(inner)
+    if s:
+        inner = s.group(3)
+        digest = hashlib.sha256(inner.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+        if int(s.group(1)) != len(inner) or s.group(2) != digest:
+            return None
+    w = _WRAPPER.match(inner)
+    return w.groups() if w else None
 
 
 @dataclass
@@ -67,13 +80,17 @@ class Relay:
     original: dict | None    # the inbox file, None if missing or unreadable
 
     def matches(self, msg) -> bool:
-        """Same author, same recipient, and the message is the relay's wrapper for THIS inbox file
-        around exactly the original text (whitespace aside). Containment is not enough: a sentence
-        added to the original would keep a clean label (review 0ae3ada8)."""
-        o, w = self.original, _WRAPPER.match(msg.body or "")
-        return bool(o and w and w.group(1) == self.uuid and _norm(o.get("body"))
-                    and o.get("from") == msg.from_ and (o.get("to") or None) == msg.to
-                    and _norm(o.get("body")) == _norm(w.group(2)))
+        """Same author, recipient and kind, answering the same message, and the message is THIS relay's wrapper for THIS inbox file
+        around exactly the original text (a relay may trim its ends). Containment is not enough: a
+        sentence added to the original would keep a clean label (review 0ae3ada8)."""
+        o, w = self.original, unwrap(msg.body)
+        if not (o and w and str(o.get("body") or "").strip()):
+            return False
+        text, re_ = str(o["body"]), str(o.get("reply_to") or "")      # the relay completes a short reply id
+        if (o.get("kind") or "msg") != msg.kind or not (msg.reply_to or "").startswith(re_) or bool(re_) != bool(msg.reply_to):
+            return False
+        return (w[0] == self.uuid and w[1] == self.relayed_by and w[2] in (text, text.rstrip(), text.strip())
+                and o.get("from") == msg.from_ and (o.get("to") or None) == msg.to)
 
 
 class Relays:
@@ -147,11 +164,11 @@ def sender_check(msg, relays: Relays, *, room: str = "", bus: str = "",
     parts: list[str] = []
     r, how = relays.find(msg)
     if r:
-        parts.append(f"RELAYED by {r.relayed_by} in the name of {who} (inbox {clean(r.uuid[:8])}"
+        parts.append(f"RELAYED by {r.relayed_by} in the name of {who} (per an unverified record, inbox {clean(r.uuid[:8])}"
                      + {"match": "", "claim": ", receipt not written yet",
                         "no-original": ", original file missing: author and text not checkable",
                         "mismatch": ")  !! DOES NOT MATCH the original inbox file (author, "
-                                    "recipient or text differs"}[how] + ")")
+                                    "recipient, relay, reply target, kind or text differs"}[how] + ")")
     sig = {
         S.VERIFIED: f"signed by key {who}",
         S.BAD_SIG: "!! BAD SIGNATURE: tampered, forged or malformed",
