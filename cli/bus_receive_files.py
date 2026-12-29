@@ -121,6 +121,9 @@ def receive(log_path, staging_dir, from_identity=None):
         header = HEADER_RE.search(body)
         if not header:
             fail.append((msg_id, "?", "header unparseable")); continue
+        # A seal that does not open the message was not checked: say so instead of trusting it.
+        if any(l.lstrip().startswith("[SEAL-OPEN") for l in body[:header.start()].splitlines()):
+            fail.append((msg_id, "?", "seal is not the first line, so it was not checked")); continue
         relpath, want_sha, nbytes = header.group(1), header.group(2), int(header.group(3))
         reason = jail_reject_reason(relpath)
         if reason:
