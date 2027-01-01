@@ -584,9 +584,9 @@ def cmd_init(args: argparse.Namespace) -> None:
 def _encrypt_if_wanted(t, args, identity: str, msg: "Message", room: str, bus: str) -> bool:
     """Encrypt `msg` in place when asked to, when the peer's conversation is already an encrypted one, or when it answers an
     encrypted message. Exits without sending if that is not possible: plain text only ever leaves here with --plain."""
-    if args.plain:
+    if getattr(args, "plain", False):          # callers that build their own args may not know the two options
         return False
-    why = "--encrypt" if args.encrypt else None
+    why = "--encrypt" if getattr(args, "encrypt", False) else None
     if why is None and envelope.is_required(identity, args.to):
         why = f"you have sent {args.to} encrypted messages before"
     everything = None
