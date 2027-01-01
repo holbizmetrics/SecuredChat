@@ -25,6 +25,7 @@ import threading
 import time
 from pathlib import Path
 
+import envelope
 import provenance
 import signing
 from transport import BUS_MARKER, FileBusTransport, GitBusTransport, Message, WebRTCTransport
@@ -499,8 +500,37 @@ def _inbox_lines(t, identity: str, everyone: bool) -> list[str]:
             + ["securedchat: do not answer these before they are relayed; list: chat.py inbox"])
 
 
-def _summary_line(m: "Message", body_width: int) -> str:
-    body = m.body.replace("\n", " ").replace("\r", " ")
+def _open_body(t, identity: str, m: "Message") -> tuple[list[str], str]:
+    """(lines to print before the text, the text). Plain messages pass through. An encrypted one is opened only after its
+    signature was judged: a body nobody signed, or whose signature is wrong, is not decrypted at all."""
+    if not envelope.is_encrypted(m.body):
+        return [], m.body
+    room, bus = _sig_ctx(t)
+    res = signing.verify(m, room=room, bus=bus)
+    try:
+        if res.status not in (signing.SigStatus.VERIFIED, signing.SigStatus.UNKNOWN_SIGNER):
+            raise envelope.EnvelopeError(f"REJECTED before decrypting: signature state is {res.status.value!r}")
+        text = envelope.unseal(m, identity, room=room, bus=bus)
+        readers = ", ".join(provenance.clean(r) for r in envelope.readers_of(m.body))
+    except envelope.EnvelopeError as e:
+        return [], f"[encrypted message {m.id[:8]} NOT opened: {e}]"
+    who = (f"signature of {provenance.clean(m.from_)} checked" if res.ok else "you sent it" if m.from_ == identity
+           else f"SENDER NOT CONFIRMED: no pinned key for {provenance.clean(m.from_)}")
+    return [f"securedchat: {m.id[:8]} was encrypted ({who}); readable for: {readers}"], text
+
+
+def _shown(m: "Message", identity: str) -> str:
+    """One-line stand-in for an encrypted body in lists. Lists never decrypt."""
+    try:
+        readers = envelope.readers_of(m.body)
+    except envelope.EnvelopeError:
+        return "[encrypted message, damaged]"
+    return f"[encrypted {'to you' if identity in readers else 'for somebody else'}, {len(m.body)} characters]"
+
+
+def _summary_line(m: "Message", body_width: int, identity: str = "") -> str:
+    body = _shown(m, identity) if envelope.is_encrypted(m.body) else m.body
+    body = body.replace("\n", " ").replace("\r", " ")
     if len(body) > body_width:
         body = body[: body_width - 1] + "…"
     # clean(): a newline in a peer-written field must not start a fake line of its own
@@ -551,6 +581,79 @@ def cmd_init(args: argparse.Namespace) -> None:
     print(t.init())
 
 
+def _encrypt_if_wanted(t, args, identity: str, msg: "Message", room: str, bus: str) -> bool:
+    """Encrypt `msg` in place when asked to, when the peer's conversation is already an encrypted one, or when it answers an
+    encrypted message. Exits without sending if that is not possible: plain text only ever leaves here with --plain."""
+    if args.plain:
+        return False
+    why = "--encrypt" if args.encrypt else None
+    if why is None and envelope.is_required(identity, args.to):
+        why = f"you have sent {args.to} encrypted messages before"
+    everything = None
+    if why is None and msg.reply_to:
+        everything = t.recv(since_id=None)
+        if any(m.id == msg.reply_to and envelope.is_encrypted(m.body) for m in everything):
+            why = "it answers an encrypted message"
+    if why is None:
+        return False
+    stop = "securedchat: NOT SENT, because {}. (Encrypting because " + why + "; --plain sends it readable for everyone with access to the bus.)"
+    if not args.to:
+        sys.exit(stop.format("a message to the whole room cannot be encrypted"))
+    if args.no_sign or not signing.have_key(identity):
+        sys.exit(stop.format("an encrypted message must be signed, and this identity has no key or --no-sign was given (run `keygen`)"))
+    try:
+        everything = t.recv(since_id=None) if everything is None else everything
+        kid, public, first = envelope.reader_key(args.to, everything, room=room, bus=bus)
+        readers = {args.to: public}
+        own = envelope.current_key(identity)
+        if own:
+            readers[identity] = own[1]
+        msg.body = envelope.seal(msg, readers, room=room, bus=bus)
+    except envelope.EnvelopeError as e:
+        sys.exit(stop.format(e))
+    if first:
+        print(f"securedchat: first encryption key of {args.to}, confirmed by their pinned signing key, is now remembered:\n"
+              f"  {envelope.spoken(kid)}", file=sys.stderr)
+    if not own:
+        print("securedchat: NOTICE you have no encryption key yourself, so YOU cannot read this message again later (`enc-keygen`)",
+              file=sys.stderr)
+    return True
+
+
+def cmd_enc_keygen(args: argparse.Namespace) -> None:
+    """Create this identity's encryption key and publish its public half, signed."""
+    t, room, identity = _build_transport(args)
+    if not signing.have_key(identity):
+        sys.exit("securedchat: an encryption key is published with your signature, so a signing key comes first (run `keygen`)")
+    try:
+        own = envelope.current_key(identity)
+        if own and not args.new:
+            kid, public = own
+        else:
+            kid, public = envelope.create_key(identity)
+    except envelope.EnvelopeError as e:
+        sys.exit(f"securedchat: {e}")
+    msg = Message.new(from_=identity, to=None, body=envelope.key_record(identity, public), kind=envelope.KEY_KIND)
+    _room, _bus = _sig_ctx(t)
+    _maybe_sign(identity, msg, room=_room, bus=_bus)
+    t.send(msg)
+    print(f"{'existing' if own and not args.new else 'new'} encryption key of {identity}, published in room {room} ({msg.id[:8]}):")
+    print(f"  {envelope.spoken(kid)}")
+    print("Peers can use it once they have pinned your SIGNING key (`trust`).")
+    if own and args.new:
+        print("Peers who know your old key are now refused until they run `enc-accept`. Tell them the line above OUTSIDE the bus.")
+
+
+def cmd_enc_accept(args: argparse.Namespace) -> None:
+    t, _, _ = _build_transport(args)
+    room, bus = _sig_ctx(t)
+    try:
+        envelope.accept_change(args.peer, " ".join(args.fingerprint), t.recv(since_id=None), room=room, bus=bus)
+    except envelope.EnvelopeError as e:
+        sys.exit(f"securedchat: {e}")
+    print(f"the new encryption key of {args.peer} is accepted")
+
+
 def cmd_send(args: argparse.Namespace) -> None:
     body = args.body if args.body is not None else sys.stdin.read()
     if not body.strip():
@@ -590,14 +693,17 @@ def cmd_send(args: argparse.Namespace) -> None:
                   f"(kept as given - threading/owed may not link)", file=sys.stderr)
     msg = Message.new(from_=identity, to=args.to, body=body, kind=args.kind, reply_to=reply_to)
     _room, _bus = _sig_ctx(t)
+    encrypted = _encrypt_if_wanted(t, args, identity, msg, _room, _bus)
     _maybe_sign(identity, msg, enabled=not args.no_sign, room=_room, bus=_bus)
     t.send(msg)
+    if encrypted:
+        envelope.require(identity, args.to)
     if args.json:
         print(msg.to_jsonl())
     else:
         # G41 (PCLA gaps-backlog): a sealed, intact send can still reach nobody because the
         # ROOM was a silent default somewhere up the call chain. The confirmation names it.
-        print(f"sent {msg.id[:8]} to {args.to or 'room'} in room {room}")
+        print(f"sent {msg.id[:8]}{' ENCRYPTED' if encrypted else ''} to {args.to or 'room'} in room {room}")
 
 
 def cmd_recv(args: argparse.Namespace) -> None:
@@ -645,8 +751,11 @@ def cmd_recv(args: argparse.Namespace) -> None:
         if args.json:
             print(m.to_jsonl())
             return
+        opened, text = _open_body(t, identity, m)
+        for line in opened:
+            print(line)
         print(prefix)
-        print(m.body)
+        print(text)
         return
     from_start = getattr(args, "from_start", False)
     # Codex review 2026-12-11 (F2): --from-start used to be honoured only when NO
@@ -728,7 +837,7 @@ def cmd_recv(args: argparse.Namespace) -> None:
     if args.summary:
         print(f"{len(msgs)} pending")
         for m in msgs:
-            print(_summary_line(m, args.summary_width))
+            print(_summary_line(m, args.summary_width, identity))
         for line in _sender_lines(t, msgs) + _inbox_lines(t, identity, not args.addressed_to_me):
             print(line)
         return
@@ -746,9 +855,11 @@ def cmd_recv(args: argparse.Namespace) -> None:
         if m.reply_to:
             prefix += f" re:{m.reply_to[:8]}"
         prefix += "]"
-        body = m.body
+        opened, body = _open_body(t, identity, m)
+        for line in opened:
+            print(line)
         if len(body) > DEFAULT_BODY_CAP:
-            body = body[:DEFAULT_BODY_CAP] + f"… [truncated {len(m.body)} chars; recv --id {m.id[:8]}]"
+            body = body[:DEFAULT_BODY_CAP] + f"… [truncated {len(body)} chars; recv --id {m.id[:8]}]"
         print(f"{prefix} {body}")
 
 
@@ -865,7 +976,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 if m.reply_to:
                     prefix += f" re:{m.reply_to[:8]}"
                 prefix += "]"
-                print(f"{prefix} {m.body}", flush=True)
+                opened, text = _open_body(t, identity, m)
+                for line in opened:
+                    print(line, flush=True)
+                print(f"{prefix} {text}", flush=True)
     except KeyboardInterrupt:
         print("\nstopped", file=sys.stderr)
 
@@ -1307,6 +1421,11 @@ def build_parser() -> argparse.ArgumentParser:
              "key exists, see `keygen`). Unsigned messages are accepted by peers "
              "unless they run recv/watch with --verify-sig strict.",
     )
+    how = s_send.add_mutually_exclusive_group()
+    how.add_argument("--encrypt", action="store_true",
+                     help="encrypt the text for --to (and yourself); refuses rather than send it readable. Stays on for that peer")
+    how.add_argument("--plain", action="store_true",
+                     help="send readable for everyone with access to the bus, even in a conversation that is otherwise encrypted")
     s_send.set_defaults(func=cmd_send)
 
     s_recv = sub.add_parser(
@@ -1575,6 +1694,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s_untrust.add_argument("principal", help="the peer identity to revoke")
     s_untrust.set_defaults(func=cmd_untrust)
+
+    s_enck = sub.add_parser(
+        "enc-keygen", help="create this identity's encryption key and publish it in the room, signed",
+        description="Needs a signing key (`keygen`). Without --new an existing key is only published again. "
+                    "Older private keys are kept, so older messages stay readable. See docs/ENCRYPTED-MESSAGES-v1.md.")
+    s_enck.add_argument("--new", action="store_true", help="replace the key; peers must then `enc-accept` the new one")
+    s_enck.set_defaults(func=cmd_enc_keygen)
+
+    s_enca = sub.add_parser("enc-accept", help="accept a peer's CHANGED encryption key, after checking the fingerprint outside the bus")
+    s_enca.add_argument("peer")
+    s_enca.add_argument("fingerprint", nargs="+", help="the whole new fingerprint, as the peer tells you")
+    s_enca.set_defaults(func=cmd_enc_accept)
 
     s_trusted = sub.add_parser(
         "trusted",

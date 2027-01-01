@@ -24,3 +24,5 @@ jobs:
           python cli/test_bus_receive_files.py
           python cli/test_bus_receive_binary.py
           python cli/test_bus_receive_sealed.py
+          pip install cryptography
+          python cli/test_envelope.py

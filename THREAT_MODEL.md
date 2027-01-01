@@ -144,6 +144,7 @@ what makes this a principle rather than an excuse.
   case) and `revoke` control frames. Deferred to v3.3.4; manual `trust`/`untrust`
   is the interim story.
 - **Body encryption** (sealed envelopes) — closes the at-rest plaintext / reader
-  axis on git/file.
+  axis on git/file, for messages to one peer that are sent with it. Built, opt-in, not yet
+  reviewed from outside: `docs/ENCRYPTED-MESSAGES-v1.md`, which also names what stays visible.
 - **Lamport clock + signature-over-clock** — closes the replay axis.
 - **External-cluster review** — the cross-family falsifier.
