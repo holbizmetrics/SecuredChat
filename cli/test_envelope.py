@@ -82,6 +82,9 @@ def main():
         check("with bob's real key it is sent", code == 0 and "ENCRYPTED" in out and "now remembered" in out, out)
         code, out = bob("recv", "--id", sent["id"])
         check("bob reads the sentence", SECRET in out and "signature of alice checked" in out, out)
+        # bob has never SENT anything encrypted yet, so only the look at the bus can save him here
+        code, out = bob("send", "quoting without a thread: nickel", "--to", "alice")
+        check("bob's first answer, WITHOUT --reply-to, is encrypted too", code == 0 and "ENCRYPTED" in out and "nickel" not in raw(), out)
         code, out = alice("recv", "--id", sent["id"])
         check("alice can read her own message again", SECRET in out, out)
         code, out = mallory("recv", "--id", sent["id"])
@@ -115,8 +118,6 @@ def main():
         check("encrypted without a signature: refused", code != 0 and "no signature" not in raw(), out)
 
         # AI-Models' review, 2027-01-01: ways a text stood readable while the sender believed otherwise
-        code, out = bob("send", "quoting without a thread: nickel", "--to", "alice")
-        check("an answer WITHOUT --reply-to is encrypted too", code == 0 and "ENCRYPTED" in out and "nickel" not in raw(), out)
         second = Person(top, "alice2"); second.env["SECUREDCHAT_IDENTITY"] = "alice"
         shutil.copytree(alice.home / "cfg", second.home / "cfg"); shutil.rmtree(second.home / "cfg/enc-keys/alice/always")
         code, out = second("send", "from my other machine: cobalt", "--to", "bob")
@@ -150,6 +151,8 @@ def main():
         sys.path.insert(0, str(HERE)); os.environ["SECUREDCHAT_HOME"] = bob.env["SECUREDCHAT_HOME"]
         import envelope
         from transport import Message
+        envelope.require("bob", "alice")
+        check("the local memory alone also knows 'Alice' as 'alice'", envelope.is_required("bob", "Alice") and not envelope.is_required("bob", "carol"))
         original = Message.from_jsonl(json.dumps(sent))
         check("CONTROL: the untouched row opens in the same room", envelope.unseal(original, "bob", room="den") == SECRET)
 
