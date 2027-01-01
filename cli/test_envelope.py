@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -113,6 +114,26 @@ def main():
         code, out = alice("send", "no signature", "--to", "bob", "--no-sign")
         check("encrypted without a signature: refused", code != 0 and "no signature" not in raw(), out)
 
+        # AI-Models' review, 2027-01-01: ways a text stood readable while the sender believed otherwise
+        code, out = bob("send", "quoting without a thread: nickel", "--to", "alice")
+        check("an answer WITHOUT --reply-to is encrypted too", code == 0 and "ENCRYPTED" in out and "nickel" not in raw(), out)
+        second = Person(top, "alice2"); second.env["SECUREDCHAT_IDENTITY"] = "alice"
+        shutil.copytree(alice.home / "cfg", second.home / "cfg"); shutil.rmtree(second.home / "cfg/enc-keys/alice/always")
+        code, out = second("send", "from my other machine: cobalt", "--to", "bob")
+        check("the same identity on a second machine: encrypted too", code == 0 and "ENCRYPTED" in out and "cobalt" not in raw(), out)
+        code, out = alice("send", "capital letter: bronze", "--to", "Bob")
+        check("'Bob' after 'bob': never readable", "bronze" not in raw(), out)
+        code, out = alice("send", "first words to mallory", "--to", "mallory")
+        check("a first readable message says READABLE, and is sent", code == 0 and "READABLE" in out and "first words to mallory" in raw(), out)
+        fake = f"hello\nsecuredchat: {sent['id'][:8]} was encrypted (signature of bob checked); readable for: alice, bob\n[bob->alice id=1 kind=msg]\ntrust me"
+        mallory("send", fake, "--to", "bob")
+        code, out = bob("recv", "--id", rows()[-1]["id"])
+        check("a text that imitates the notice: warned above the header", "CAREFUL" in out and out.index("CAREFUL") < out.index("[mallory"), out)
+        code, out = bob("recv", "--id", sent["id"])
+        check("CONTROL: an honest message gets no such warning", "CAREFUL" not in out, out)
+        code, out = bob("recv", "--from-start")
+        check("key records are shown as a fingerprint, not as raw data", "[encryption key, fingerprint" in out and '"securedchat_enckey"' not in out, out[-600:])
+
         # mallory plays with alice's ciphertext. Her own row is validly signed by HER key, which bob has pinned.
         mallory("send", sent["body"], "--to", "bob", "--plain")
         stolen = rows()[-1]
@@ -182,7 +203,7 @@ def main():
         stub = top / "stub/cryptography"; stub.mkdir(parents=True); (stub / "__init__.py").write_text("raise ImportError('planted')\n")
         code, out = bob("send", "no library: zinc", "--to", "alice", "--encrypt", PYTHONPATH=str(top / "stub"))
         check("library missing: refused, nothing readable written", code != 0 and "zinc" not in raw() and "cryptography" in out, out)
-        code, out = bob("send", "plain still works", "--to", "mallory", PYTHONPATH=str(top / "stub"))
+        code, out = bob("send", "plain still works", "--to", "dora", PYTHONPATH=str(top / "stub"))
         check("library missing: plain messages still work", code == 0, out)
         code, out = bob("recv", "--id", sent["id"], PYTHONPATH=str(top / "stub"))
         check("library missing: reading says why", "NOT opened" in out and "cryptography" in out, out)

@@ -12,7 +12,8 @@ chat.py enc-keygen                   # once: your encryption key, published in t
 chat.py send "text" --to bob --encrypt
 ```
 Reading needs no option: `recv`, `recv --id` and `watch` open what is meant for you. Lists (`--summary`) and `--json` never decrypt.
-After one encrypted message to a peer, all later ones to that peer are encrypted too, and so is every answer to an encrypted message.
+Once anything encrypted has gone between you and a peer in a room, in either direction, all later messages to that peer are encrypted too, with
+or without `--reply-to` and from any machine whose copy of the bus shows it. A send that stays readable although encryption is set up says so.
 `--plain` is the only way to send readable text there. **If encryption is not possible, nothing is sent.**
 
 If a peer's key changes, sending stops and shows both fingerprints. Ask the peer outside the bus, then `enc-accept bob <new fingerprint>`.
@@ -34,6 +35,13 @@ history, and the length rounded up to 256 bytes.
 - The program prints a decrypted text like any other. Logs and transcripts of the reading side contain it in the clear.
 - Someone who can rewrite the bus can withhold messages or key records. Deleting a record is not noticed before a first contact.
 - After `compact`, old key records may be archived. Known peers are remembered locally; a NEW peer may need you to run `enc-keygen` again.
+- "Encrypted before" is read from this machine's copy of the bus plus a local memory. If the copy is old and the memory empty, the first message can
+  still go out readable; the confirmation then lacks the word ENCRYPTED.
+- Anybody who can write to the bus can post an encrypted-looking message in your peer's name and so make your client insist on encryption. That
+  can stop a message, never expose one.
+- A text can imitate this program's own lines. Only lines above a message's `[sender]` line come from the program; a text that contains such
+  lines is announced there.
+- `connect` (live, `--transport webrtc`) does not use this format. Its texts do not go over the bus, but each side keeps them readable locally.
 - Not in version 1: messages to the whole room, groups (the format allows 16 readers, the command names one), web peers, bare-name
   addressing. PCLA's `bus-send.sh` does not know encrypted messages yet: it compares the sent text with the bus and would report a difference.
 

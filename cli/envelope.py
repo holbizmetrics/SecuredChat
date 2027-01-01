@@ -158,6 +158,14 @@ def pinned(identity: str) -> dict | None:
     return {"kid": fingerprint(public), "public": public, "since": d.get("since")}
 
 
+def pinned_or_own(identity: str, peer: str) -> bool:
+    """Is encryption set up here at all, on either side? Used only to decide whether a readable send deserves a word."""
+    try:
+        return _pin_path(peer).exists() or (_own_dir(identity) / "current").exists()
+    except signing.SigningError:
+        return False
+
+
 def pin(identity: str, public: bytes) -> str:
     _write_private(_pin_path(identity), json.dumps({"public": _b64(public), "since": int(time.time())}) + "\n")
     return fingerprint(public)
@@ -220,10 +228,9 @@ def require(identity: str, peer: str) -> None:
 
 
 def is_required(identity: str, peer: str | None) -> bool:
-    try:
-        return bool(peer) and _required_path(identity, peer).exists()
-    except signing.SigningError:
-        return False
+    """Compared without regard to upper and lower case: 'Bob' after 'bob' must lead to a refusal, never to readable text."""
+    folder = _own_dir(identity) / "always"
+    return bool(peer) and folder.is_dir() and any(p.name.casefold() == peer.casefold() for p in folder.iterdir())
 
 
 # ----- the envelope ------------------------------------------------------------ #

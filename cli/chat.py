@@ -503,8 +503,10 @@ def _inbox_lines(t, identity: str, everyone: bool) -> list[str]:
 def _open_body(t, identity: str, m: "Message") -> tuple[list[str], str]:
     """(lines to print before the text, the text). Plain messages pass through. An encrypted one is opened only after its
     signature was judged: a body nobody signed, or whose signature is wrong, is not decrypted at all."""
+    if m.kind == envelope.KEY_KIND:
+        return [], _key_line(m)
     if not envelope.is_encrypted(m.body):
-        return [], m.body
+        return _imitation(m.id, m.body), m.body
     room, bus = _sig_ctx(t)
     res = signing.verify(m, room=room, bus=bus)
     try:
@@ -516,7 +518,34 @@ def _open_body(t, identity: str, m: "Message") -> tuple[list[str], str]:
         return [], f"[encrypted message {m.id[:8]} NOT opened: {e}]"
     who = (f"signature of {provenance.clean(m.from_)} checked" if res.ok else "you sent it" if m.from_ == identity
            else f"SENDER NOT CONFIRMED: no pinned key for {provenance.clean(m.from_)}")
-    return [f"securedchat: {m.id[:8]} was encrypted ({who}); readable for: {readers}"], text
+    return [f"securedchat: {m.id[:8]} was encrypted ({who}); readable for: {readers}"] + _imitation(m.id, text), text
+
+
+def _imitation(msg_id: str, text: str) -> list[str]:
+    """A text can contain lines that look like this program's own. The text stays as it is (checksums are made over it); the warning
+    stands BEFORE the message's header, where no text can reach."""
+    if not re.search(r"(?im)^\s*securedchat:", text):
+        return []
+    return [f"securedchat: CAREFUL, the text of {msg_id[:8]} itself contains lines starting with 'securedchat:'. Only lines ABOVE a "
+            f"message's [sender] line come from this program"]
+
+
+def _key_line(m: "Message") -> str:
+    try:
+        return f"[encryption key, fingerprint {envelope.spoken(envelope.fingerprint(envelope.read_key_record(m)))}]"
+    except envelope.EnvelopeError as e:
+        return f"[unusable encryption key: {e}]"
+
+
+def _encrypted_before(t, identity: str, peer: str) -> bool:
+    """Has anything encrypted ever gone between these two in this room, in either direction? Asked of the bus (the local copy, no
+    network), so it also holds on a second machine and for an answer without --reply-to. A forged row can only cause MORE encryption."""
+    read = getattr(t, "_read_all", None)
+    if read is None:
+        return False
+    same = lambda a, b: bool(a and b) and (a.casefold() == b.casefold() or _addressed_to(a, b) or _addressed_to(b, a))
+    return any(envelope.is_encrypted(m.body) and ((m.from_ == identity and same(m.to, peer)) or (same(m.from_, peer) and same(identity, m.to)))
+               for m in read())
 
 
 def _shown(m: "Message", identity: str) -> str:
@@ -529,7 +558,7 @@ def _shown(m: "Message", identity: str) -> str:
 
 
 def _summary_line(m: "Message", body_width: int, identity: str = "") -> str:
-    body = _shown(m, identity) if envelope.is_encrypted(m.body) else m.body
+    body = _key_line(m) if m.kind == envelope.KEY_KIND else _shown(m, identity) if envelope.is_encrypted(m.body) else m.body
     body = body.replace("\n", " ").replace("\r", " ")
     if len(body) > body_width:
         body = body[: body_width - 1] + "…"
@@ -589,12 +618,16 @@ def _encrypt_if_wanted(t, args, identity: str, msg: "Message", room: str, bus: s
     why = "--encrypt" if getattr(args, "encrypt", False) else None
     if why is None and envelope.is_required(identity, args.to):
         why = f"you have sent {args.to} encrypted messages before"
+    if why is None and args.to and _encrypted_before(t, identity, args.to):
+        why = f"there are encrypted messages between you and {args.to} in this room"
     everything = None
     if why is None and msg.reply_to:
         everything = t.recv(since_id=None)
         if any(m.id == msg.reply_to and envelope.is_encrypted(m.body) for m in everything):
             why = "it answers an encrypted message"
     if why is None:
+        if args.to and envelope.pinned_or_own(identity, args.to):
+            print(f"securedchat: this text is READABLE for everyone with access to the bus; --encrypt would hide it", file=sys.stderr)
         return False
     stop = "securedchat: NOT SENT, because {}. (Encrypting because " + why + "; --plain sends it readable for everyone with access to the bus.)"
     if not args.to:
