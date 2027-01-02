@@ -511,7 +511,8 @@ def _open_body(t, identity: str, m: "Message") -> tuple[list[str], str]:
     res = signing.verify(m, room=room, bus=bus)
     try:
         if res.status not in (signing.SigStatus.VERIFIED, signing.SigStatus.UNKNOWN_SIGNER):
-            raise envelope.EnvelopeError(f"REJECTED before decrypting: signature state is {res.status.value!r}")
+            raise envelope.EnvelopeError(f"REJECTED before decrypting: signature state is {res.status.value!r}"
+                                         + (f" ({res.detail})" if res.detail else ""))
         text = envelope.unseal(m, identity, room=room, bus=bus)
         readers = ", ".join(provenance.clean(r) for r in envelope.readers_of(m.body))
     except envelope.EnvelopeError as e:

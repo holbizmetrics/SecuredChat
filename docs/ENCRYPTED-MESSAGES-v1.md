@@ -4,6 +4,11 @@
 devices not yet run. Code: `cli/envelope.py`. Tests: `cli/test_envelope.py`. Decisions and reasons:
 `DESIGN-NOTE-optional-e2e-encryption-2026-11-20.md`.
 
+## What it needs
+On every machine that sends or reads encrypted messages: **`ssh-keygen` from OpenSSH 8.2 or newer** (keys and signatures; on Debian and Ubuntu the package
+`openssh-client`) and **the Python package `cryptography`**. If one is missing, nothing is sent or opened, and the message says which. Tried with cryptography 40.0.2
+on Python 3.10 (Windows).
+
 ## Using it
 ```
 chat.py keygen                       # once: your signing key

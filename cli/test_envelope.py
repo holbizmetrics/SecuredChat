@@ -42,7 +42,25 @@ class Person:
         return (self.home / "cfg/keys" / (self.name + ".pub")).read_text().strip()
 
 
+def missing():
+    """What this machine lacks. Without it nothing below can be tested, and that must not look like a pass or like a crash."""
+    out = []
+    tool = os.environ.get("SECUREDCHAT_SSH_KEYGEN", "ssh-keygen")
+    if not shutil.which(tool):
+        out.append(f"{tool} (OpenSSH 8.2 or newer: every key and every signature needs it)")
+    try:
+        import cryptography  # noqa: F401
+    except ImportError:
+        out.append("the Python package cryptography")
+    return out
+
+
 def main():
+    lack = missing()
+    if lack:
+        print("NOT RUN, missing on this machine: " + "; ".join(lack))
+        print("RECORD: envelope checks=0 failed=0 NOT-RUN")
+        sys.exit(2)
     with tempfile.TemporaryDirectory() as d:
         top = pathlib.Path(d)
         (top / "bus").mkdir()
